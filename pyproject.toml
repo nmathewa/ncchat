@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# The chat add-on for gmpas, in its own repository and on PyPI. It
+# needs a gmpas core with the add-on API it was built for (CORE_API in its
+# package, checked by gmpas._addons), not one exact release: an installed
+# core that satisfies the range is kept, and a newer core from PyPI does not
+# break it.
+[project]
+name = "gmpas-chat"
+version = "0.11.0"
+description = "The chat add-on for gmpas: ask for a view in words, with API models"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+license-files = ["LICENSE"]
+authors = [
+    { name = "Nirmal Mathew Alex", email = "nalex2023@my.fit.edu" },
+    { name = "May Wong", email = "mwong@ucar.edu" },
+    { name = "Jimy Dudhia", email = "dudhia@ucar.edu" },
+    { name = "Pallav Ray", email = "pray@fit.edu" },
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+]
+dependencies = [
+    "gmpas>=0.11",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7.0"]
+dev = ["gmpas-chat[test]", "ruff>=0.4"]
+
+[project.urls]
+Homepage = "https://github.com/nmathewa/gmpas-chat"
+Issues = "https://github.com/nmathewa/gmpas-chat/issues"
+"gmpas core" = "https://github.com/nmathewa/gmpas-lib"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gmpas_chat"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+filterwarnings = [
+    # a silent nan/overflow in geometry or masking is a bug, not a warning
+    "error::RuntimeWarning",
+    "error::SyntaxWarning",
+    "ignore:numpy.ndarray size changed:RuntimeWarning",
+]
+
+[tool.ruff]
+line-length = 92
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "NPY"]
+
+[tool.ruff.lint.per-file-ignores]
+# the panel's HTML, CSS and JavaScript as strings: not wrapped to Python's width
+"src/gmpas_chat/page.py" = ["E501"]
