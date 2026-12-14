@@ -1,4 +1,4 @@
-"""Requests read by code, with no model (gmpas_chat.parse).
+"""Requests read by code, with no model (ncchat.parse).
 
 The reader answers only when every content word of a request is placed, and
 hands the request on whenever two readings fit; these tests hold both halves:
@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import pytest
 
-import gmpas_chat as chat
-from gmpas_chat import parse
+import ncchat as chat
+from ncchat import parse
 
 LEVELS = [1000.0, 925.0, 850.0, 700.0, 500.0, 250.0]
 TIMES = ["2012-02-13 00:00", "2012-02-13 06:00", "2012-02-13 12:00", "2012-02-13 18:00",

@@ -96,7 +96,7 @@ function chatBoot(){
   $("#cfgClear").style.display=c.has_key ? "" : "none";
   $("#chathint").style.whiteSpace="pre-wrap";
   if(c.error || !c.configured){
-    // with no model, gmpas still reads plain requests itself (gmpas_chat.parse)
+    // with no model, gmpas still reads plain requests itself (ncchat.parse)
     $("#chatGo").disabled=false; $("#chatAll").style.display="none";
     $("#chatcfg").open=true;
     chatSay(c.error || "gmpas reads plain requests itself; name a model below for the rest",

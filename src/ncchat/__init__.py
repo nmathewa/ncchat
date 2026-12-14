@@ -1,6 +1,6 @@
 """A view asked for in plain words, written as a script by a model.
 
-The gmpas_chat add-on, behind `pip install "gmpas[chat]"`; the core viewer
+The ncchat add-on, `pip install ncchat`; the core viewer
 reaches it through gmpas._addons and shows no chat panel without it.
 
     "wind speed at the third level over the Maritime Continent, in Mercator"
@@ -1026,7 +1026,7 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
     {"script": the text, "state": what `gmpas.script.resolve` made of it}; a
     request that is a script already is applied as written, with no model
     asked, and the answer says so with "direct": True; so is one code reads
-    whole (gmpas_chat.parse), with "parsed": True as well.
+    whole (ncchat.parse), with "parsed": True as well.
     Raises ChatError when there is no usable script after one retry.
     `record`, when given, is filled with what is logged: the rounds, the
     tool calls of an agent run, the outcome.
@@ -1202,7 +1202,7 @@ def _direct(text: str, meta: dict, current: str) -> dict | None:
 
 def _parsed(text: str, meta: dict, current: str) -> tuple[dict | None, list[str]]:
     """A request code reads whole -- "sst over Japan", "temperature at 850
-    hPa, red to blue" -- applied with no model asked (gmpas_chat.parse), and
+    hPa, red to blue" -- applied with no model asked (ncchat.parse), and
     what it could not place: (None, words) for one it cannot read, or whose
     script the checker refuses."""
     from . import parse

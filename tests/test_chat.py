@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-import gmpas_chat as chat
+import ncchat as chat
 
 META = {
     "variables": [{"name": "t2m", "label": "2 m temperature [K]", "levels": 1},
@@ -26,7 +26,7 @@ META = {
     "colour_options": {"levels": {}},
 }
 CFG = {"url": "http://nowhere", "model": "stand-in", "timeout": 5.0, "log": "off"}
-#: A request in words that gmpas does not read alone (gmpas_chat.parse), so a
+#: A request in words that gmpas does not read alone (ncchat.parse), so a
 #: model is asked: what these tests are about.
 ASK = "the temperature, as a forecaster would show it"
 

@@ -37,7 +37,7 @@ jobs:
             pip install "git+https://github.com/nmathewa/gmpas-lib@main"
           fi
           pip install -e ".[test]"
-          python -c "import gmpas, gmpas_chat; print('gmpas', gmpas.__version__)"
+          python -c "import gmpas, ncchat; print('gmpas', gmpas.__version__)"
 
       - name: Run the tests
         env:

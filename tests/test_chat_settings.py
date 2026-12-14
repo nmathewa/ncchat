@@ -17,7 +17,7 @@ from http.server import ThreadingHTTPServer
 import pytest
 from gmpas import viewer
 
-import gmpas_chat as chat
+import ncchat as chat
 
 
 @pytest.fixture

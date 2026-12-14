@@ -8,7 +8,7 @@ build-backend = "hatchling.build"
 # core that satisfies the range is kept, and a newer core from PyPI does not
 # break it.
 [project]
-name = "gmpas-chat"
+name = "ncchat"
 version = "0.11.0"
 description = "The chat add-on for gmpas: ask for a view in words, with API models"
 readme = "README.md"
@@ -29,20 +29,20 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Atmospheric Science",
 ]
 dependencies = [
-    "gmpas>=0.11",
+    "gmpas>=0.11.2",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=7.0"]
-dev = ["gmpas-chat[test]", "ruff>=0.4"]
+dev = ["ncchat[test]", "ruff>=0.4"]
 
 [project.urls]
-Homepage = "https://github.com/nmathewa/gmpas-chat"
-Issues = "https://github.com/nmathewa/gmpas-chat/issues"
+Homepage = "https://github.com/nmathewa/ncchat"
+Issues = "https://github.com/nmathewa/ncchat/issues"
 "gmpas core" = "https://github.com/nmathewa/gmpas-lib"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/gmpas_chat"]
+packages = ["src/ncchat"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -63,4 +63,4 @@ select = ["E", "F", "I", "UP", "B", "NPY"]
 
 [tool.ruff.lint.per-file-ignores]
 # the panel's HTML, CSS and JavaScript as strings: not wrapped to Python's width
-"src/gmpas_chat/page.py" = ["E501"]
+"src/ncchat/page.py" = ["E501"]

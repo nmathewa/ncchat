@@ -11,7 +11,7 @@ import pytest
 from gmpas import script
 
 import chat_eval as E
-import gmpas_chat as chat
+import ncchat as chat
 
 CFG = {"url": "http://nowhere", "model": "stand-in", "timeout": 5.0, "log": "off"}
 
@@ -19,7 +19,7 @@ CFG = {"url": "http://nowhere", "model": "stand-in", "timeout": 5.0, "log": "off
 @pytest.fixture(autouse=True)
 def _model_answers(monkeypatch):
     """What is judged here is the stand-in's reply, so a request gmpas reads
-    alone (gmpas_chat.parse) is still put to the stand-in."""
+    alone (ncchat.parse) is still put to the stand-in."""
     monkeypatch.setattr(chat, "_parsed", lambda text, meta, current: (None, []))
 
 

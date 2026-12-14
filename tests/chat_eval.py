@@ -8,8 +8,8 @@
 A case is a request as someone would type it -- plain, misspelt, chatty,
 written as GrADS or Ferret or xarray, about a place, about something the file
 does not hold -- and what a right answer does to the view. The model named in
-the chat configuration (`gmpas_chat`) is asked each one once, through
-`gmpas_chat.ask`, so the prompt, the checker and the one retry are the real
+the chat configuration (`ncchat`) is asked each one once, through
+`ncchat.ask`, so the prompt, the checker and the one retry are the real
 ones; the answer is judged by what it would leave on screen, not by how it is
 spelt, because many scripts say the same thing.
 
@@ -37,7 +37,7 @@ if __name__ == "__main__":      # from a checkout: its gmpas, not an installed o
 
 from gmpas import script  # noqa: E402
 
-import gmpas_chat as chat  # noqa: E402
+import ncchat as chat  # noqa: E402
 
 #: The files asked about: `mpas`, a global MPAS run with one time step and ten
 #: surface fields; `era5`, a small lat/lon file of t, u, v and z on 15 levels
