@@ -15,9 +15,11 @@ import threading
 from http.server import ThreadingHTTPServer
 
 import pytest
-from gmpas import viewer
 
+import host
 import ncchat as chat
+
+viewer = host.module("viewer")
 
 
 @pytest.fixture

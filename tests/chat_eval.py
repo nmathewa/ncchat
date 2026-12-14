@@ -35,9 +35,8 @@ HERE = Path(__file__).resolve().parent
 if __name__ == "__main__":      # from a checkout: its gmpas, not an installed one
     sys.path.insert(0, str(HERE.parent / "src"))
 
-from gmpas import script  # noqa: E402
-
 import ncchat as chat  # noqa: E402
+from ncchat._host import script  # noqa: E402
 
 #: The files asked about: `mpas`, a global MPAS run with one time step and ten
 #: surface fields; `era5`, a small lat/lon file of t, u, v and z on 15 levels

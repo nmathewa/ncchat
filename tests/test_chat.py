@@ -63,7 +63,8 @@ def test_the_model_is_told_the_file_and_the_view():
     assert "t: T; 3 levels on level, numbered 0 to 2 = 1000, 850, 500 hPa" \
         in chat.system_prompt(listed)
     # every option the prompt offers for the fast map is one the page has
-    from gmpas import colour
+    import host
+    colour = host.module("colour")
     assert {"levels", "reverse", "norm", "center", "extend"} <= set(colour.OPTIONS)
     assert "4 time step(s) on time, 0 to 3" in system["content"]
     assert "Mercator" in system["content"] and "vectors(u" in system["content"]

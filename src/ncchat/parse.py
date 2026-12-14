@@ -2,7 +2,7 @@
 
 `read(text, meta, current)` settles what it can of a request -- a field, a
 pressure level, a place, a palette, a projection, a colour range or option,
-a time -- from the file's own names and labels and gmpas's gazetteer, and
+a time -- from the file's own names and labels and the viewer's gazetteer, and
 says which words it could not place. With none left over, its script is the
 answer and no model is asked; otherwise a model is.
 
@@ -17,7 +17,7 @@ import difflib
 import re
 from datetime import datetime, timedelta
 
-from gmpas import places
+from ._host import places
 
 #: Words that carry no meaning of their own in a request for a view.
 STOP = set("""a an the of at in on over for to and with me my please can could you i we

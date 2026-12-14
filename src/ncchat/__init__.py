@@ -1,7 +1,8 @@
 """A view asked for in plain words, written as a script by a model.
 
-The ncchat add-on, `pip install ncchat`; the core viewer
-reaches it through gmpas._addons and shows no chat panel without it.
+The ncchat add-on, `pip install ncchat`, for two viewers: gmpas, and ncvista
+on its own. Each reaches it through its `_addons` and shows no chat panel
+without it; `_host` says which one is running.
 
     "wind speed at the third level over the Maritime Continent, in Mercator"
 
@@ -14,14 +15,14 @@ becomes
 
 The model is the one named in a small file (see `config_path`): an Ollama
 server by default, or any server that speaks the OpenAI chat API (vLLM,
-llama.cpp, LM Studio, a hosted one), or Anthropic's API. gmpas ships no model
+llama.cpp, LM Studio, a hosted one), or Anthropic's API. ncchat ships no model
 and talks to no server but that one, over plain HTTP: every provider is one
 request built by `_request` and one answer read by `_answer`, so chat needs no
 client package and nothing beyond the standard library.
 
 The model is told what the open file holds and which keys a script may set,
 and is asked for script lines and nothing else. Its reply is text, and it is
-treated as text: `gmpas.script` parses it and checks it against the file, so
+treated as text: the viewer's `script` parses it and checks it against the file, so
 the worst a wrong reply can do is name a setting that is refused. One refusal
 is sent back for a second try. Nothing the model writes is ever evaluated.
 
@@ -68,9 +69,9 @@ import re
 import time
 from pathlib import Path
 
-from gmpas import script as _script
+from ._host import script as _script
 
-#: the gmpas add-on API this package was built for (gmpas._addons.API)
+#: the add-on API this package was built for (`_addons.API` in either viewer)
 CORE_API = 1
 
 #: The longest request taken, in characters.
@@ -598,7 +599,7 @@ def _check_context(got: dict, body: dict) -> None:
     used = got.get("prompt_eval_count") if isinstance(got, dict) else None
     size = ((body.get("options") or {}).get("num_ctx")) if isinstance(body, dict) else None
     if isinstance(used, int) and size and used >= CONTEXT_WARN * size:
-        print(f"gmpas: the chat prompt used {used:,} of the model's {size:,}-token "
+        print(f"ncchat: the chat prompt used {used:,} of the model's {size:,}-token "
               f"context, so part of it may have been cut; set a larger "
               f"`context = ` in {config_path()}", file=sys.stderr)
 
@@ -987,7 +988,7 @@ MAX_HISTORY = 6
 def ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
         post=_post, history=None, record: dict | None = None) -> dict:
     """See `_ask`. The answer also carries "ran": the data the view reads
-    once the script is applied, as xarray code (gmpas.transcript), so the
+    once the script is applied, as xarray code (the viewer's transcript), so the
     user sees what was done in the language it follows."""
     got = _ask(text, meta, current, cfg, post, history, record)
     ran = _ran(current, got["state"], meta)
@@ -1001,7 +1002,7 @@ def ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
 def _ran(current: str, state: dict, meta: dict) -> str:
     """The whole view after `state` is applied to the one on screen, as
     xarray code; empty when it reads no field."""
-    from gmpas import transcript
+    from ._host import transcript
 
     try:
         view = _script.resolve(_script.parse(current), meta) if current.strip() else {}
@@ -1023,7 +1024,7 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
     "the same, but zoomed on Africa" has something to mean; `history` is the
     earlier requests of this conversation and what was answered, as
     [{"request": ..., "reply": ...}], so that "no, the other one" does. Returns
-    {"script": the text, "state": what `gmpas.script.resolve` made of it}; a
+    {"script": the text, "state": what the viewer's `script.resolve` made of it}; a
     request that is a script already is applied as written, with no model
     asked, and the answer says so with "direct": True; so is one code reads
     whole (ncchat.parse), with "parsed": True as well.
@@ -1047,8 +1048,8 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
     if cfg is None:
         cfg = load_config()
     if cfg is None:
-        # with no model, the requests gmpas reads itself are still answered
-        raise ChatError(f"gmpas could not read this itself ({'; '.join(unread)}), and "
+        # with no model, the requests ncchat reads itself are still answered
+        raise ChatError(f"ncchat could not read this itself ({'; '.join(unread)}), and "
                         f"no model is configured to ask: name one in the model form "
                         f"below", kind="said")
     asked = text if not current.strip() else \
@@ -1100,7 +1101,7 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
 def _named_places(text: str) -> str:
     """The places a request names, looked up in gmpas's gazetteer and said as
     facts, so the model need not know where they are."""
-    from gmpas import places
+    from ._host import places
 
     lines = []
     for name, found in places.find(text):

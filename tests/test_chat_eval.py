@@ -8,10 +8,10 @@ one wrong -- a case that judged badly would blame the model for it.
 from __future__ import annotations
 
 import pytest
-from gmpas import script
 
 import chat_eval as E
 import ncchat as chat
+from ncchat._host import script
 
 CFG = {"url": "http://nowhere", "model": "stand-in", "timeout": 5.0, "log": "off"}
 

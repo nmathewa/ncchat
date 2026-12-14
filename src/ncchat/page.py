@@ -1,8 +1,8 @@
-"""The chat panel of gmpas's viewer page, and the routes behind it.
+"""The chat panel of the viewer's page (gmpas's or ncvista's), and the routes behind it.
 
-gmpas's own page has three slots for an add-on -- its styles, a panel at the
+The viewer's own page has three slots for an add-on -- its styles, a panel at the
 top of the right column, its script -- and calls the functions an add-on
-puts in ADDON_BOOT once the page has loaded (gmpas.viewer._dressed). This
+puts in ADDON_BOOT once the page has loaded (_dressed in its viewer). This
 module fills them, and answers what the panel asks of the server:
 
   meta()                  what the page shows of chat.conf (no key)
@@ -96,10 +96,10 @@ function chatBoot(){
   $("#cfgClear").style.display=c.has_key ? "" : "none";
   $("#chathint").style.whiteSpace="pre-wrap";
   if(c.error || !c.configured){
-    // with no model, gmpas still reads plain requests itself (ncchat.parse)
+    // with no model, ncchat still reads plain requests itself (ncchat.parse)
     $("#chatGo").disabled=false; $("#chatAll").style.display="none";
     $("#chatcfg").open=true;
-    chatSay(c.error || "gmpas reads plain requests itself; name a model below for the rest",
+    chatSay(c.error || "ncchat reads plain requests itself; name a model below for the rest",
             !!c.error);
     return;
   }
@@ -150,8 +150,8 @@ async function chatAsk(){
       return; }
     $("#scriptBox").value=d.script;
     a.textContent=d.script.trim();
-    if(d.parsed) chatLine("ran", "replied by gmpas");
-    // what the view now reads, in xarray: the transcript (gmpas.transcript)
+    if(d.parsed) chatLine("ran", "replied by ncchat");
+    // what the view now reads, in xarray: the transcript
     if(d.ran) chatLine("ran", d.ran.trim()).title="the data this view reads, as xarray";
     const ok=await scriptRun(d.script);
     if(ok && ANSWER){

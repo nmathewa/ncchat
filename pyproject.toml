@@ -2,15 +2,13 @@
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
-# The chat add-on for gmpas, in its own repository and on PyPI. It
-# needs a gmpas core with the add-on API it was built for (CORE_API in its
-# package, checked by gmpas._addons), not one exact release: an installed
-# core that satisfies the range is kept, and a newer core from PyPI does not
-# break it.
+# The chat add-on for gmpas and ncvista, in its own repository. It needs a
+# viewer with the add-on API it was built for (CORE_API in its package,
+# checked by the viewer's _addons), not one exact release.
 [project]
 name = "ncchat"
 version = "0.11.0"
-description = "The chat add-on for gmpas: ask for a view in words, with API models"
+description = "The chat add-on for gmpas and ncvista: ask for a view in words, with API models"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -28,11 +26,14 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
 ]
-dependencies = [
-    "gmpas>=0.11.2",
-]
+# It runs in either viewer, and pip cannot say "one of two": the viewer is
+# installed on its own, or brought by an extra. With neither, importing ncchat
+# says what to install.
+dependencies = []
 
 [project.optional-dependencies]
+gmpas = ["gmpas>=0.11.2"]
+ncvista = ["ncvista>=0.12.0"]
 test = ["pytest>=7.0"]
 dev = ["ncchat[test]", "ruff>=0.4"]
 

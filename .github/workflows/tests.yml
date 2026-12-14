@@ -36,7 +36,7 @@ jobs:
           if [ "${{ matrix.core }}" = main ]; then
             pip install "git+https://github.com/nmathewa/gmpas-lib@main"
           fi
-          pip install -e ".[test]"
+          pip install -e ".[test,gmpas]"
           python -c "import gmpas, ncchat; print('gmpas', gmpas.__version__)"
 
       - name: Run the tests
