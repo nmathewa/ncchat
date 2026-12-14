@@ -47,18 +47,20 @@ Agent mode. With `agent = on` (the default, whatever the provider) the model
 may take a few steps before it answers, by calling tools the same three ways
 over: Ollama's `tools` and `tool_calls`, the OpenAI API's `tools` and `tool`
 replies, Anthropic's `tool_use` and `tool_result` blocks. The tools are
-`describe_file` (what the file holds), `check_script` (parse and check a
-script against the file and the view, nothing drawn), and `apply` (the final
-script, with a note for the user if there is one). A plain-text reply ends the
-run too, as in the one-shot path. There is no tool that computes a value:
-"where is it largest" is a question the page answers once the script is
-applied. At most `steps` rounds of tool calls are taken (default 6, each
-request bounded by `timeout`); a model that is still calling tools after that
-is asked once more the one-shot way. The script it ends with goes through the
-same checker and the same single retry as ever, and nothing it says is
-evaluated. `agent = off` keeps the one-shot path exactly, which is also the
-only path for a model that cannot call tools. Every tool call and its result
-is kept in the log.
+`describe_file` (what the file holds), `check_script` (parse and check a script
+against the file and the view, nothing drawn), and `apply` (the final script,
+with a note for the user if there is one). A plain-text reply ends the run too,
+as in the one-shot path. Where the running viewer can, there are also tools
+that read numbers from the file: `value_at` (one place), `extreme` (the largest
+or smallest in a box) and `box_stats` (the mean, spread and range of a box).
+The viewer computes them; their arguments are read as script lines are, and the
+numbers go to the model named in chat.conf like the rest. At most `steps`
+rounds of tool calls are taken (default 6, each request bounded by `timeout`);
+a model that is still calling tools after that is asked once more the one-shot
+way. The script it ends with goes through the same checker and the same single
+retry as ever, and nothing it says is evaluated. `agent = off` keeps the
+one-shot path exactly, which is also the only path for a model that cannot call
+tools. Every tool call and its result is kept in the log.
 """
 
 from __future__ import annotations
@@ -358,6 +360,12 @@ Draw several things as one figure, in order, the first underneath:
     (borders() is between countries, states() between states and provinces)
     ocean(facecolor="lightblue")  gridlines(labels=True, dlon=10, dlat=10)
     Draw land() and ocean() before the fields they sit under.
+  text("10:00 local time", x=0.5, y=0.9, fontsize=14, background="white")
+    writes words on the map (x, y: 0 to 1 across and up the map). The words
+    may hold {local_time} (UTC plus lon/15 hours at the middle of the view),
+    {time} {date} {utc} {lon} {lat} {lon_min} {lon_max} {lat_min} {lat_max};
+    they are filled in from the step and the view. figure(title=, subtitle=)
+    takes the same names.
   figure(title="...", subtitle="...", projection="Robinson", look="ferret",
          colorbar="right")   projection: PlateCarree, Robinson, Mollweide,
          EqualEarth, Orthographic, NorthPolarStereo, SouthPolarStereo,
@@ -503,7 +511,7 @@ def system_prompt(meta: dict) -> str:
         "nothing after the equals sign: `vmin =`. A layer is not a setting: to "
         "take one out of a figure, write the figure's other calls again without "
         "it.\n"
-        "- Not possible yet: an average or a sum over space; a trend; a sum or "
+        f"- Not possible yet: {_NO_AVERAGE} a trend; a sum or "
         "a standard deviation over time; saving or animating (the page's export "
         "buttons do those); a cross-section. Say so in one line starting `# `, "
         "and do not draw something else in its place.\n"
@@ -545,14 +553,14 @@ def _post(cfg: dict, messages: list[dict]) -> str:
     return _send(cfg, messages)["text"]
 
 
-def _talk(cfg: dict, messages: list[dict]) -> dict:
-    """One round with the model, tools on offer: {"text": ..., "calls":
+def _talk(cfg: dict, messages: list[dict], tools: list[dict]) -> dict:
+    """One round with the model, `tools` on offer: {"text": ..., "calls":
     [{"id", "name", "args"}]}. Arguments that were not JSON come back as the
     text, for `_run_tool` to refuse."""
-    return _send(cfg, messages, tools=True)
+    return _send(cfg, messages, tools)
 
 
-def _send(cfg: dict, messages: list[dict], tools: bool = False) -> dict:
+def _send(cfg: dict, messages: list[dict], tools: list[dict] | None = None) -> dict:
     """One round with the model over plain HTTP, whichever provider the
     configuration names: {"text", "calls"}. Every provider is a request built
     by `_request` and an answer read by `_answer`; nothing else differs.
@@ -575,7 +583,7 @@ def _send(cfg: dict, messages: list[dict], tools: bool = False) -> dict:
                         "server") from None
 
 
-def _context_for(cfg: dict, messages: list[dict], tools: bool) -> int:
+def _context_for(cfg: dict, messages: list[dict], tools: list[dict] | None) -> int:
     """The context to ask Ollama for: chat.conf's `context`, or enough for
     this request -- its characters over three, a rough count of tokens that
     errs high, plus room for the reply -- rounded up to a power of two."""
@@ -583,7 +591,7 @@ def _context_for(cfg: dict, messages: list[dict], tools: bool) -> int:
         return int(cfg["context"])
     chars = sum(len(str(m.get("content") or "")) for m in messages)
     if tools:
-        chars += len(json.dumps(TOOLS))
+        chars += len(json.dumps(tools))
     need = chars // 3 + MAX_REPLY_TOKENS
     size = MIN_CONTEXT
     while size < need and size < MAX_CONTEXT:
@@ -605,7 +613,7 @@ def _check_context(got: dict, body: dict) -> None:
 
 
 def _request(cfg: dict, provider: str, messages: list[dict],
-             tools: bool) -> tuple[str, dict, dict]:
+             tools: list[dict] | None) -> tuple[str, dict, dict]:
     """The address, headers and body of one round, in `provider`'s shape."""
     key = _key(cfg)
     wire = _as_wire(provider, messages)
@@ -636,7 +644,7 @@ def _request(cfg: dict, provider: str, messages: list[dict],
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         url = cfg["url"] + "/api/chat"
     if tools:
-        body["tools"] = _tool_list(provider)
+        body["tools"] = _tool_list(provider, tools)
     return url, headers, body
 
 
@@ -727,6 +735,63 @@ TOOLS = [
                      "description": "a line for the user, if there is one to say"}}}},
 ]
 
+_WHERE = {
+    "var": {"type": "string", "description": "a field, or an expression such as "
+                                             "hypot(u, v) or t - 273.15"},
+    "time": {"type": "string", "description": "a step number from 0, or its label; "
+                                              "left out, the step on screen"},
+    "level": {"type": "string", "description": "a level by its value as listed, such "
+              "as 850, or its number from 0; left out, the level on screen"}}
+_REGION = {"type": "string", "description": "a place by name, or west, east, south, "
+                                            "north; left out, the area on screen"}
+
+#: Tools that read numbers from the file, by the viewer's method that answers
+#: each: one is offered only where the running viewer has that method.
+NUMBER_TOOLS = {
+    "probe": {
+        "name": "value_at",
+        "description": "The value of a field at one place, from the nearest grid point.",
+        "parameters": {"type": "object", "required": ["var", "lon", "lat"], "properties": {
+            **_WHERE, "lon": {"type": "number"}, "lat": {"type": "number"}}}},
+    "extreme": {
+        "name": "extreme",
+        "description": "The largest or smallest value of a field in an area, and where.",
+        "parameters": {"type": "object", "required": ["var", "what"], "properties": {
+            **_WHERE, "region": _REGION,
+            "what": {"type": "string", "enum": ["max", "min"]}}}},
+    "stats": {
+        "name": "box_stats",
+        "description": "The mean, standard deviation, smallest and largest value of a "
+                       "field over an area, at one step and level.",
+        "parameters": {"type": "object", "required": ["var"], "properties": {
+            **_WHERE, "region": _REGION}}},
+}
+
+
+#: said with every number: a small model otherwise goes on to write a script
+#: for what it has just been told
+_SAY_IT = ("\nIf this is what was asked, finish now: reply with one line starting "
+           "`# ` that says it, and no script.")
+
+
+def _number_tools(viewer) -> list[dict]:
+    return [tool for method, tool in NUMBER_TOOLS.items()
+            if callable(getattr(viewer, method, None))]
+
+
+_NUMBERS_PROMPT = (
+    "Tools that read numbers from the file: {names}. A question whose answer is a "
+    "number is answered by calling one, then finishing with one line starting `# ` "
+    "that gives the number, its units, and the area, step and level the tool says it "
+    "is for; no script is needed unless the request also changes the map. Never give "
+    "a number no tool gave you. To show where a field is largest or smallest on the "
+    "page, x.max() and x.min() are still the script to write.\n")
+#: what the system prompt says cannot be done, and what is left of it where
+#: box_stats is on offer
+_NO_AVERAGE = "an average or a sum over space;"
+_NO_AVERAGE_MAP = ("a sum over space, or a map of an average over space (the average "
+                   "over an area is a number: box_stats);")
+
 _AGENT_PROMPT = (
     "\n\nYou may call tools before you answer. describe_file lists what the file "
     "holds; check_script says whether a script is accepted and what it would "
@@ -816,7 +881,112 @@ def _check_script(text, meta: dict, shown) -> str:
     return "accepted. It would set:\n" + _summary(state, meta)
 
 
-def _run_tool(call: dict, meta: dict, shown) -> str:
+def _number(tool: str, args: dict, meta: dict, current: str, viewer) -> str:
+    """What a number tool answers: the viewer's number, with its units and the
+    step, level and area it is for. The arguments are read as script lines, so
+    a field, a label or a place means here what it means in a script."""
+    def given(key):
+        value = args.get(key)
+        if isinstance(value, (list, tuple)):
+            value = ", ".join(str(v) for v in value)
+        return "" if value is None else " ".join(str(value).split())
+
+    if not given("var"):
+        raise ValueError("var is the field to read")
+    fields = {v["name"]: v for v in meta.get("variables", [])}
+
+    def deepest(text: str) -> dict:
+        """The field with the most levels that an expression reads."""
+        read = [fields[w] for w in re.findall(r"[A-Za-z_]\w*", text) if w in fields]
+        return max(read, key=lambda v: v.get("levels", 1), default={})
+
+    asked = {key: given(key) for key in ("var", "time", "level", "region")}
+    values = deepest(asked["var"]).get("level_values") or []
+    try:
+        # "850" is level 850 hPa to a model, where a script wants its number
+        value = float(asked["level"] or "nan")
+        if value >= len(values) and value in values:
+            asked["level"] = str(list(values).index(value))
+    except ValueError:
+        pass                                   # "850 hPa": the script reads it
+    lines = [f"{key} = {said}" for key, said in asked.items() if said]
+    _, state = _script.read("\n".join(lines) + "\n", meta, None)
+    var = state.get("var")
+    if not var or "ask" in state:
+        raise ValueError(f"{given('var')!r} is not a field to read")
+    try:
+        view = _script.resolve(_script.parse(current), meta) if current.strip() else {}
+    except _script.ScriptError:
+        view = {}
+    deep = deepest(var)
+    count = deep.get("levels", 1)
+
+    step = state.get("time")
+    step = int((view.get("time") or 0) if step is None else step)
+    level = state.get("level")
+    if level is None:
+        level = view.get("level") or 0
+        level = level if level < count else 0
+    level = int(level)
+    if level >= count:
+        raise ValueError(f"level {level} is outside {var}'s {count} level(s), "
+                         f"numbered from 0")
+
+    labels = meta.get("labels") or []
+    at = [f"step {step}" + (f" ({labels[step]})" if 0 <= step < len(labels) else "")]
+    if count > 1:
+        values = deep.get("level_values") or []
+        at.append(f"level {level}" + (f" ({values[level]:g} {deep.get('level_units') or ''}"
+                                      .rstrip() + ")" if level < len(values) else ""))
+    units = fields[var].get("units") or "" if var in fields else ""
+    if not units and var in fields:
+        said = re.search(r"\[([^\]]+)\]\s*$", fields[var].get("label") or "")
+        units = said[1] if said else ""
+
+    def num(value) -> str:
+        return "none" if value is None else f"{value:.6g} {units}".rstrip()
+
+    if tool == "value_at":
+        try:
+            lon, lat = float(args["lon"]), float(args["lat"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("lon and lat are numbers, in degrees") from None
+        got = viewer.probe(lon, lat, var, step, level)
+        if got.get("cell", 0) < 0:
+            return f"there is no data at lon {lon:g}, lat {lat:g}: outside the grid"
+        value = got["value"]
+        if value is None or value != value:
+            return f"{var} has no value at lon {got['lon']:g}, lat {got['lat']:g}"
+        return (f"{var} = {num(value)} at lon {got['lon']:g}, lat {got['lat']:g} "
+                f"(the nearest point); {', '.join(at)}")
+
+    box = state.get("region") or view.get("region") or meta.get("home")
+    if not box:
+        raise ValueError("region is needed: a place, or west, east, south, north")
+    box = [float(v) for v in box]
+    area = given("region") if state.get("region") else \
+        "the area on screen" if view.get("region") else "the whole file"
+    at.append(f"{area}, " + ", ".join(f"{v:g}" for v in box)
+              + " (west, east, south, north)")
+    if tool == "extreme":
+        what = args.get("what")
+        if what not in ("max", "min"):
+            raise ValueError("what is max or min")
+        got = viewer.extreme(var, step, level, box, what)
+        return (f"the {'largest' if what == 'max' else 'smallest'} {var} is "
+                f"{num(got['value'])} at lon {got['lon']:g}, lat {got['lat']:g}; "
+                f"{', '.join(at)}")
+    got = viewer.stats(var, step, level, box)
+    if got.get("mean") is None:
+        return f"{var} has no values there; {', '.join(at)}"
+    return (f"{var}: mean {num(got['mean']['area_weighted'])} (weighted by area; "
+            f"{num(got['mean']['unweighted'])} unweighted), standard deviation "
+            f"{num(got['std']['area_weighted'])}, smallest {num(got['min'])}, largest "
+            f"{num(got['max'])}, over {got['valid']} grid points with a value and "
+            f"{got['missing']} without; {', '.join(at)}")
+
+
+def _run_tool(call: dict, meta: dict, shown, current: str = "", viewer=None) -> str:
     """What a tool answers. A fault in the call is an answer too -- the model
     reads it and tries again -- never an exception."""
     try:
@@ -825,17 +995,27 @@ def _run_tool(call: dict, meta: dict, shown) -> str:
             return _describe_file(meta)
         if call["name"] == "check_script":
             return _check_script(args.get("script"), meta, shown)
+        if call["name"] in {t["name"] for t in _number_tools(viewer)}:
+            try:
+                return _number(call["name"], args, meta, current, viewer) + _SAY_IT
+            except Exception as exc:             # the viewer's read, whatever it met
+                return f"error: {exc or type(exc).__name__}"
     except ValueError as exc:
         return f"error: {exc}"
     return f"error: there is no tool {call['name']!r}; the tools are " \
-           f"{', '.join(t['name'] for t in TOOLS)}"
+           f"{', '.join(t['name'] for t in _offered(viewer))}"
 
 
-def _tool_list(provider: str) -> list[dict]:
+def _offered(viewer) -> list[dict]:
+    """The tools of one run: the three every run has, and the viewer's numbers."""
+    return TOOLS[:-1] + _number_tools(viewer) + TOOLS[-1:]
+
+
+def _tool_list(provider: str, tools: list[dict]) -> list[dict]:
     if provider == "anthropic":
         return [{"name": t["name"], "description": t["description"],
-                 "input_schema": t["parameters"]} for t in TOOLS]
-    return [{"type": "function", "function": t} for t in TOOLS]
+                 "input_schema": t["parameters"]} for t in tools]
+    return [{"type": "function", "function": t} for t in tools]
 
 
 def _as_wire(provider: str, messages: list[dict]) -> list[dict]:
@@ -893,15 +1073,21 @@ def _given(args) -> str:
 
 
 def _agent(cfg: dict, messages: list[dict], meta: dict, record: dict, shown,
-           talk=_talk) -> str | None:
+           current: str = "", viewer=None, talk=_talk) -> str | None:
     """Let the model call tools until it ends the run: its final reply, as
     text, or None when it was still calling tools after `steps` rounds."""
     work = [dict(m) for m in messages]
+    tools = _offered(viewer)
+    names = [t["name"] for t in _number_tools(viewer)]
+    if "box_stats" in names:
+        work[0]["content"] = work[0]["content"].replace(_NO_AVERAGE, _NO_AVERAGE_MAP)
     work[0]["content"] += _AGENT_PROMPT
+    if names:
+        work[0]["content"] += _NUMBERS_PROMPT.format(names=", ".join(names))
     log = record["tools"] = []
     nudged = False
     for turn in range(1, cfg.get("steps", DEFAULT_STEPS) + 1):
-        got = talk(cfg, work)
+        got = talk(cfg, work, tools)
         if not got["calls"] and not got["text"].strip():
             # a reasoning model that thought and said nothing -- gpt-oss does
             # this now and then: ask again, which spends one of the steps
@@ -936,7 +1122,7 @@ def _agent(cfg: dict, messages: list[dict], meta: dict, record: dict, shown,
                     log.append({"turn": turn, "tool": "apply", "args": call["args"]})
                     return reply
             else:
-                result = _run_tool(call, meta, shown)
+                result = _run_tool(call, meta, shown, current, viewer)
             log.append({"turn": turn, "tool": call["name"], "args": call["args"],
                         "result": result})
             work.append({"role": "tool", "id": call["id"], "name": call["name"],
@@ -986,11 +1172,11 @@ MAX_HISTORY = 6
 
 
 def ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
-        post=_post, history=None, record: dict | None = None) -> dict:
+        post=_post, history=None, record: dict | None = None, viewer=None) -> dict:
     """See `_ask`. The answer also carries "ran": the data the view reads
     once the script is applied, as xarray code (the viewer's transcript), so the
     user sees what was done in the language it follows."""
-    got = _ask(text, meta, current, cfg, post, history, record)
+    got = _ask(text, meta, current, cfg, post, history, record, viewer)
     ran = _ran(current, got["state"], meta)
     if ran:
         got["ran"] = ran
@@ -1017,7 +1203,7 @@ def _ran(current: str, state: dict, meta: dict) -> str:
 
 
 def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
-         post=_post, history=None, record: dict | None = None) -> dict:
+         post=_post, history=None, record: dict | None = None, viewer=None) -> dict:
     """The script for `text`, checked against the file `meta` describes.
 
     `current` is the view on screen, as a script, so a request such as
@@ -1030,7 +1216,8 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
     whole (ncchat.parse), with "parsed": True as well.
     Raises ChatError when there is no usable script after one retry.
     `record`, when given, is filled with what is logged: the rounds, the
-    tool calls of an agent run, the outcome.
+    tool calls of an agent run, the outcome. `viewer`, when given, is the open
+    file's: an agent run may read numbers from it (NUMBER_TOOLS).
     """
     text = " ".join(text.split())
     if not text:
@@ -1076,7 +1263,7 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
         if cfg.get("agent") and post is _post:
             record["agent"] = True
             try:
-                reply = _agent(cfg, messages, meta, record, shown)
+                reply = _agent(cfg, messages, meta, record, shown, current, viewer)
             except ChatError as exc:
                 # a model that takes no tools is asked the one-shot way
                 if exc.kind != "no_tools":

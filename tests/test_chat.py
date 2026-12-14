@@ -807,13 +807,13 @@ def test_an_empty_agent_round_is_asked_again():
     record: dict = {}
     reply = chat._agent({**CFG, "agent": True}, [{"role": "system", "content": "s"},
                                                  {"role": "user", "content": "q"}],
-                        META, record, None, talk=lambda cfg, work: rounds.pop(0))
+                        META, record, None, talk=lambda cfg, work, tools: rounds.pop(0))
     assert reply == "var = t2m\n" and record["tools"] == [{"turn": 1, "empty": True}]
     # always empty: out of steps, and the request is asked the one-shot way
     record = {}
     assert chat._agent({**CFG, "agent": True, "steps": 2},
                        [{"role": "system", "content": "s"}], META, record, None,
-                       talk=lambda cfg, work: {"text": " ", "calls": []}) is None
+                       talk=lambda cfg, work, tools: {"text": " ", "calls": []}) is None
 
 
 def test_a_script_is_applied_without_asking_the_model(tmp_path, monkeypatch):
@@ -931,5 +931,144 @@ def test_an_agent_that_only_describes_is_nudged_once():
     record: dict = {}
     reply = chat._agent({**CFG, "agent": True}, [{"role": "system", "content": "s"},
                                                  {"role": "user", "content": "q"}],
-                        META, record, None, talk=lambda cfg, work: rounds.pop(0))
+                        META, record, None, talk=lambda cfg, work, tools: rounds.pop(0))
     assert reply == "var = t2m\n" and {"turn": 1, "nudge": True} in record["tools"]
+
+
+# --------------------------------------------------------- numbers from the file
+
+ON_LEVELS = {**META, "variables": [
+    {"name": "t", "label": "T", "units": "K", "levels": 3, "dim": "level",
+     "level_values": [1000.0, 850.0, 500.0], "level_units": "hPa"},
+    {"name": "t2m", "label": "2 m temperature [K]", "levels": 1}]}
+
+
+class _Viewer:
+    """A viewer that keeps what it was asked. gmpas's has no `stats`."""
+
+    def __init__(self):
+        self.asked = []
+
+    def probe(self, lon, lat, var, time, level):
+        self.asked.append(("probe", lon, lat, var, time, level))
+        if lat > 80:
+            return {"cell": -1, "lon": lon, "lat": lat, "value": float("nan")}
+        return {"cell": 4, "lon": 140.0, "lat": 35.0,
+                "value": float("nan") if lat < -80 else 281.25}
+
+    def extreme(self, var, time, level, extent, what="max"):
+        self.asked.append(("extreme", var, time, level, extent, what))
+        if extent[0] == 1.0:
+            raise ValueError("there is no data in this view")
+        return {"what": what, "value": 301.5, "cell": 1, "lon": 135.0, "lat": 35.0}
+
+
+class _WithStats(_Viewer):
+    def stats(self, var, time, level, extent):
+        self.asked.append(("stats", var, time, level, extent))
+        return {"mean": {"area_weighted": 277.914, "unweighted": 277.907},
+                "std": {"area_weighted": 4.3, "unweighted": 4.2},
+                "min": 270.0, "max": 285.0, "valid": 9, "missing": 1}
+
+
+def _names(tools):
+    return [t["name"] for t in tools]
+
+
+def test_number_tools_are_offered_only_where_the_viewer_has_them():
+    assert _names(chat._offered(None)) == ["describe_file", "check_script", "apply"]
+    assert _names(chat._offered(_Viewer())) == \
+        ["describe_file", "check_script", "value_at", "extreme", "apply"]
+    assert _names(chat._offered(_WithStats()))[-2:] == ["box_stats", "apply"]
+    refused = chat._run_tool({"name": "box_stats", "args": {"var": "t"}}, ON_LEVELS, None,
+                             "", _Viewer())
+    assert "there is no tool 'box_stats'" in refused
+
+
+def _asked(name, view="", viewer=None, **args):
+    viewer = viewer or _WithStats()
+    said = chat._run_tool({"name": name, "args": args}, ON_LEVELS, None, view, viewer)
+    return said, viewer.asked[-1] if viewer.asked else None
+
+
+def test_a_number_is_read_where_a_script_would_read_it():
+    # a level by its value, a step by its label, a place by its name
+    said, asked = _asked("box_stats", var="t.sel(level=850)", time="2012-03-01 12:00",
+                         region="Japan")
+    assert asked[:4] == ("stats", "t", 2, 1) and 125 < asked[4][0] < asked[4][1] < 155
+    assert "mean 277.914 K (weighted by area; 277.907 K unweighted)" in said
+    assert "step 2 (2012-03-01 12:00), level 1 (850 hPa), Japan" in said
+    # a model gives a level as it would say it: by value, with or without units
+    for level in (850, "850", "850 hPa", "1"):
+        assert _asked("box_stats", var="t", level=level)[1][3] == 1, level
+    # what is not named is what is on screen
+    view = "var = t\ntime = 3\nlevel = 2\nregion = 10, 20, 30, 40\n"
+    said, asked = _asked("extreme", view, var="t", what="min")
+    assert asked == ("extreme", "t", 3, 2, [10.0, 20.0, 30.0, 40.0], "min")
+    assert "smallest t is 301.5 K" in said and "the area on screen" in said
+    # the level on screen is not asked of a field without it; units from its label
+    said, asked = _asked("value_at", view, var="t2m", lon=140, lat="35")
+    assert asked == ("probe", 140.0, 35.0, "t2m", 3, 0)
+    assert "t2m = 281.25 K at lon 140, lat 35" in said and "level" not in said
+
+
+def test_a_number_tool_that_cannot_answer_says_why():
+    assert "outside the grid" in _asked("value_at", var="t", lon=0, lat=89)[0]
+    assert "has no value" in _asked("value_at", var="t", lon=0, lat=-89)[0]
+    for args in ({}, {"var": "nope"}, {"var": "t", "region": "Atlantis"},
+                 {"var": "t", "level": "9"}, {"var": "__import__('os')"},
+                 {"var": "t\nregion = 1, 2, 3, 4\ntime = 99"}):
+        said, asked = _asked("box_stats", **args)
+        assert said.startswith("error: ") and asked is None, (args, said)
+    assert _asked("extreme", var="t", what="most")[0] == "error: what is max or min"
+    # a fault in the viewer is an answer, not a failed request
+    assert _asked("extreme", var="t", what="max", region=[1, 2, 3, 4])[0] == \
+        "error: there is no data in this view"
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_question_for_a_number_is_answered_in_words(agent_server, provider):
+    base, seen, replies = agent_server
+    answer = "T averages 277.9 K over Japan at 850 hPa"
+    replies += [_reply(provider, "", ("box_stats", {"var": "t.sel(level=850)",
+                                                    "region": "Japan"})),
+                _reply(provider, "", ("apply", {"script": "", "message": answer}))]
+    with pytest.raises(chat.ChatError, match=answer) as err:
+        chat.ask("what is the average temperature over Japan", ON_LEVELS,
+                 cfg=_cfg(provider, base), viewer=_WithStats())
+    assert err.value.kind == "said"
+    (_, said), = _tool_results(provider, seen[1][1])
+    assert "mean 277.914 K" in said
+    prompt = seen[0][1].get("system") or seen[0][1]["messages"][0]["content"]
+    assert "box_stats" in prompt and chat._NO_AVERAGE not in prompt
+    # without such a viewer the model is told, as before, that it cannot
+    assert chat._NO_AVERAGE in chat.system_prompt(ON_LEVELS)
+
+
+def test_the_average_is_the_file_s_own(tmp_path):
+    """The whole way with a real viewer: ncvista's numbers against numpy's."""
+    viewer_of = pytest.importorskip("ncvista").GenericViewer
+    if not hasattr(viewer_of, "stats"):
+        pytest.skip("this ncvista has no box statistics")
+    import numpy as np
+    import xarray as xr
+
+    lat, lon = np.arange(-90, 91, 10.0), np.arange(0, 360, 10.0)
+    values = np.random.default_rng(0).normal(280, 5, (2, lat.size, lon.size))
+    path = tmp_path / "t.nc"
+    xr.Dataset({"t": (("time", "lat", "lon"), values, {"units": "K"})},
+               coords={"time": np.array(["2012-03-01", "2012-03-02"], "M8[ns]"),
+                       "lat": ("lat", lat, {"units": "degrees_north"}),
+                       "lon": ("lon", lon, {"units": "degrees_east"})}).to_netcdf(path)
+    viewer = viewer_of(str(path))
+    try:
+        said = chat._run_tool({"name": "box_stats", "args": {
+            "var": "t", "time": -1, "region": [100, 140, 20, 50]}}, viewer.describe(),
+            None, "", viewer)
+    finally:
+        viewer.close()
+    box = values[1, 11:15, 10:15]
+    weights = np.cos(np.radians(lat[11:15]))
+    mean = (box * weights[:, None]).sum() / (weights.sum() * 5)
+    assert f"mean {mean:.6g} K (weighted by area; {box.mean():.6g} K" in said
+    assert f"smallest {box.min():.6g} K, largest {box.max():.6g} K" in said

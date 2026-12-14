@@ -188,7 +188,7 @@ def get(path: str, q: dict, viewer) -> tuple[int, dict]:
         said = []
     try:
         return 200, ask(q.get("text", ""), viewer.describe(), q.get("script", ""),
-                        history=said)
+                        history=said, viewer=viewer)
     except ChatError as exc:
         # `kind` tells the model's own words from a fault
         return 400, {"error": str(exc), "kind": exc.kind}
