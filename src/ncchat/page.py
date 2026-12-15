@@ -34,6 +34,17 @@ body.chat:not(.allctl) #extentsec{display:none!important}
             border-left:2px solid var(--line);padding-left:6px}
 #chatlog .a.bad{color:#e88}
 #chatlog .a.said{font:inherit;color:var(--fg)}
+#chatMode{display:none;align-items:center;gap:10px;margin-top:8px}
+#chatKnob{width:28px;height:28px;border-radius:50%;border:1px solid var(--line);padding:0;
+  position:relative;flex:none;background:none;cursor:pointer}
+#chatKnob::after{content:"";position:absolute;left:12.5px;top:3px;width:2px;height:9px;
+  border-radius:1px;background:var(--fg);transform-origin:1px 10px;
+  transform:rotate(var(--turn,0deg));transition:transform .15s}
+#chatStops{display:flex;gap:2px}
+#chatStops button{background:none;border:0;padding:2px 5px;cursor:pointer;font-size:11px;
+  color:var(--dim)}
+#chatStops button[aria-checked=true]{color:var(--fg);font-weight:600}
+#chatlog .pick{display:block;width:100%;text-align:left;margin:3px 0}
 #chatlog .ran{font:11px monospace;white-space:pre-wrap;color:var(--dim);opacity:.8;
   border-left:2px solid var(--dim);padding-left:6px;margin:2px 0 6px}
 """
@@ -44,6 +55,10 @@ PANEL = """  <div class="sec" id="chatsec" style="display:none"><label>ask</labe
       placeholder="wind speed over Africa, in Mercator"></textarea>
     <div class="row" style="margin-top:6px"><button id="chatGo" style="flex:1">ask</button>
       <button id="chatAll" title="show or hide the other controls">controls</button></div>
+    <div id="chatMode">
+      <button id="chatKnob" type="button" aria-label="turn the model dial"></button>
+      <div id="chatStops" role="radiogroup" aria-label="which model answers"></div>
+    </div>
     <div class="hint" id="chathint"></div>
     <details id="chatcfg"><summary>model</summary>
       <!-- a form, because browsers warn about a password field outside one -->
@@ -81,6 +96,54 @@ function chatLine(cls, text){
 // that model; with none, its model form is open and asking waits for it.
 const PLACEHOLDER={ollama:"http://127.0.0.1:11434", openai:"http://127.0.0.1:8000/v1",
                    anthropic:"https://api.anthropic.com"};
+// The dial: which model answers what ncchat cannot read itself. Its stops are
+// those the named models allow, from "nothing leaves" to "sent to the cloud".
+const MODE_SAID={local:"stays on this machine", auto:"both models, as chat.conf says",
+                cloud:"each request is sent to the cloud"};
+let MODE="";
+// the line under the dial never names a model the dial has ruled out
+function chatWho(){
+  const c=M.chat;
+  chatSay(MODE==="local" || MODE==="cloud" ? MODE_SAID[MODE] :
+    `answered by ${c.model}`+(c.advisor ? `, advised by ${c.advisor}` : ""));
+}
+function chatTurn(list, name){
+  MODE=name;
+  const at=list.indexOf(name), span=list.length>2 ? 55 : 45;
+  $("#chatKnob").style.setProperty("--turn",
+    (list.length>1 ? -span+at*(2*span/(list.length-1)) : 0)+"deg");
+  $("#chatKnob").title=MODE_SAID[name];
+  $("#chatStops").querySelectorAll("button").forEach(b=>
+    b.setAttribute("aria-checked", b.dataset.mode===name));
+}
+function chatModes(c){
+  const list=["local","auto","cloud"].filter(n=>(c.modes||[]).includes(n));
+  $("#chatMode").style.display=list.length>1 ? "flex" : "none";
+  $("#chatStops").textContent="";
+  const pick=name=>{ chatTurn(list, name); chatWho();
+    try{ localStorage.setItem("ncchat.mode", name); }catch(e){} };
+  list.forEach(n=>{ const b=document.createElement("button");
+    b.type="button"; b.role="radio"; b.dataset.mode=n; b.textContent=n;
+    b.title=MODE_SAID[n]; b.onclick=()=>pick(n); $("#chatStops").append(b); });
+  $("#chatKnob").onclick=()=>pick(list[(list.indexOf(MODE)+1)%list.length]);
+  let kept=""; try{ kept=localStorage.getItem("ncchat.mode")||""; }catch(e){}
+  chatTurn(list, list.includes(kept) ? kept : "auto");
+}
+// the buttons of a question ncchat asks itself: each carries its script
+function chatPick(line, choices, before){
+  choices.forEach(c=>{
+    const b=document.createElement("button"); b.className="pick"; b.textContent=c.label;
+    b.onclick=async ()=>{
+      line.querySelectorAll("button").forEach(x=>x.disabled=true);
+      $("#scriptBox").value=c.script;
+      CHAT.push({request:c.label, reply:c.script, view:before});
+      chatLine("a", c.script.trim());
+      await scriptRun(c.script);
+    };
+    line.append(b);
+  });
+  $("#chatlog").scrollTop=1e9;
+}
 function chatBoot(){
   if(!M.chat || !M.script) return;
   $("#chatsec").style.display="";
@@ -106,7 +169,8 @@ function chatBoot(){
   $("#chatGo").disabled=false; $("#chatAll").style.display="";
   document.body.classList.add("chat");
   $("#right h1").textContent="ask";
-  chatSay(`answered by ${c.model}`);
+  chatModes(c);
+  chatWho();
   relayout();
 }
 async function chatSave(clear){
@@ -137,20 +201,24 @@ async function chatAsk(){
   chatLine("q", text);
   const a=chatLine("a", M.chat.model ? `asking ${M.chat.model}\\u2026` : "reading\\u2026");
   try{
-    const r=await fetch("api/chat?"+new URLSearchParams({text, script:scriptText(),
-      history:JSON.stringify(CHAT.slice(-6))}));
+    const before=scriptText();            // what "undo" returns to
+    const r=await fetch("api/chat?"+new URLSearchParams({text, script:before,
+      mode:MODE, history:JSON.stringify(CHAT.slice(-6))}));
     const d=await r.json();
     // what was said is sent with the next request: "no, the other one" and
     // "still the same" mean nothing without it
-    CHAT.push({request:text, reply:r.ok ? d.script : "# "+d.error});
+    CHAT.push({request:text, reply:r.ok ? d.script : "# "+d.error, view:before});
     // the model's own words -- it cannot, or it was not asked about the map --
     // are an answer, not a fault: only a fault is shown as one
     if(!r.ok){
-      a.textContent=String(d.error); a.classList.add(d.kind==="said" ? "said" : "bad");
+      a.textContent=String(d.error);
+      if(d.choices){ a.classList.add("said"); chatPick(a, d.choices, before); return; }
+      a.classList.add(d.kind==="said" ? "said" : "bad");
       return; }
     $("#scriptBox").value=d.script;
     a.textContent=d.script.trim();
     if(d.parsed) chatLine("ran", "replied by ncchat");
+    if(d.by) chatLine("ran", "written by the advisor, "+d.by);
     // what the view now reads, in xarray: the transcript
     if(d.ran) chatLine("ran", d.ran.trim()).title="the data this view reads, as xarray";
     const ok=await scriptRun(d.script);
@@ -188,10 +256,12 @@ def get(path: str, q: dict, viewer) -> tuple[int, dict]:
         said = []
     try:
         return 200, ask(q.get("text", ""), viewer.describe(), q.get("script", ""),
-                        history=said, viewer=viewer)
+                        history=said, viewer=viewer, mode=q.get("mode", ""))
     except ChatError as exc:
         # `kind` tells the model's own words from a fault
-        return 400, {"error": str(exc), "kind": exc.kind}
+        offered = getattr(exc, "choices", None)
+        return 400, {"error": str(exc), "kind": exc.kind,
+                     **({"choices": offered} if offered else {})}
 
 
 def post(path: str, given: dict) -> tuple[int, dict]:

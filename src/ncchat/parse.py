@@ -219,11 +219,14 @@ def _look(req: _Request):
     """Projection, palette and colour options."""
     meta = req.meta
     for said, proj in PROJ_WORDS.items():
-        if req.take(said) and proj in meta.get("projections", []):
+        # one the viewer lacks stays unplaced, so the request is handed on
+        if proj in meta.get("projections", []) and req.take(said):
+            if "proj" in req.lines:
+                raise HandOn("two projections")
             req.lines["proj"] = proj
             req.take("stereographic"), req.take("view"), req.take("globe")
     for said, cmap in CMAP_WORDS.items():
-        if req.take(said) and cmap in meta.get("cmaps", []):
+        if cmap in meta.get("cmaps", []) and req.take(said):
             req.lines["cmap"] = cmap
     palette = PALETTE_SAID.search(req.raw)
     cmaps = meta.get("cmaps", [])
@@ -243,7 +246,11 @@ def _time(req: _Request) -> int | None:
     """A time: a label named by its parts, an end of the run, or a step from
     the one on screen. Returns the year named, which is not a level."""
     when = _times(req.meta.get("labels", [])) if req.meta.get("labels") else None
-    want = _time_parts(req.lower)
+    want, said = _time_parts(req.lower)
+    rel = list(RELATIVE.finditer(req.lower))
+    ends = [e for e in ENDS for w in req.words if w == e]
+    if len(rel) + len(ends) + bool(want) > 1:
+        raise HandOn("more than one time")
     if want:
         if not when:
             raise HandOn("time without readable labels")
@@ -254,7 +261,7 @@ def _time(req: _Request) -> int | None:
         req.lines["time"] = str(hits[0])
         for w in ("utc", "z", "noon", "midnight", *MONTHS):
             req.take(w)
-        for w in re.findall(r"\d+(?:st|nd|rd|th)?", _norm(req.lower.replace(":", ""))):
+        for w in re.findall(r"\d+(?:st|nd|rd|th)?", " ".join(said).replace(":", "")):
             req.take(w)
     for end, step in ENDS.items():
         if req.take(end):
@@ -264,33 +271,42 @@ def _time(req: _Request) -> int | None:
             req.take("in")
             for u in TIME_WORDS:
                 req.take(u)
-    rel = RELATIVE.search(req.lower)
-    if rel:
-        req.lines["time"] = str(_step_from(rel, when, _current(req.current, "time")))
-        for w in rel[0].split():
+    for hit in rel:
+        req.lines["time"] = str(_step_from(hit, when, _current(req.current, "time")))
+        for w in hit[0].split():
             req.take(_norm(w))
     return want.get("year")
 
 
-def _time_parts(t: str) -> dict:
-    want = {}
-    if (c := re.search(r"\b(\d{1,2}):(\d{2})\b", t)):
-        want["hour"], want["minute"] = int(c[1]), int(c[2])
-    elif (c := re.search(r"\b(\d{1,2})\s*(?:utc|z)\b", t)):
-        want["hour"], want["minute"] = int(c[1]), 0
-    elif "noon" in t:
-        want["hour"], want["minute"] = 12, 0
-    elif "midnight" in t:
-        want["hour"], want["minute"] = 0, 0
-    if (c := re.search(r"\b(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b|\b(\d{1,2})\s+(?=" +
-                       "|".join(MONTHS) + r")", t)):
-        want["day"] = int(c[1] or c[2])
-    for name, num in MONTHS.items():
-        if re.search(rf"\b{name}\b", t):
-            want["month"] = num
-    if (c := re.search(r"\b(1[89]\d\d|20\d\d)\b", t)):
-        want["year"] = int(c[1])
-    return want
+#: A time of day, a day of the month and a year, as a request says them.
+CLOCK = re.compile(r"\b(\d{1,2}):(\d{2})\b|\b(\d{1,2})\s*(?:utc|z)\b"
+                   r"|\b(noon)\b|\b(midnight)\b")
+DAY = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)\b|\b(\d{1,2})\s+(?=" + "|".join(MONTHS) + ")")
+YEAR = re.compile(r"\b(1[89]\d\d|20\d\d)\b")
+MONTH = re.compile(rf"\b({'|'.join(MONTHS)})\b")
+
+
+def _time_parts(t: str) -> tuple[dict, list[str]]:
+    """The parts of a time that `t` names, and the text that names them."""
+    want, said = {}, []
+    for pattern in (CLOCK, DAY, MONTH, YEAR):
+        hits = list(pattern.finditer(t))
+        if len({h[0].strip() for h in hits}) > 1:
+            raise HandOn("more than one time")
+        if not hits:
+            continue
+        c = hits[0]
+        said.append(c[0])
+        if pattern is CLOCK:
+            want["hour"] = 12 if c[4] else 0 if c[5] else int(c[1] or c[3])
+            want["minute"] = int(c[2] or 0)
+        elif pattern is DAY:
+            want["day"] = int(c[1] or c[2])
+        elif pattern is MONTH:
+            want["month"] = MONTHS[c[1]]
+        else:
+            want["year"] = int(c[1])
+    return want, said
 
 
 def _step_from(rel, when, now) -> int:

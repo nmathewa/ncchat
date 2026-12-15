@@ -356,7 +356,8 @@ C("cannot", "t_oml at 850 hPa", refuse="level", core=False)
 # ------------------------------------------------------------------- judging
 
 def _norm(value) -> str:
-    return re.sub(r"\s+", "", str(value))
+    # MetPy's wind speed is the same field as hypot()
+    return re.sub(r"\s+", "", str(value)).replace("mpcalc.wind_speed(", "hypot(")
 
 
 def _is(value, want) -> bool:
@@ -470,7 +471,9 @@ def judge(case: dict, got: dict) -> list[str]:
              and s <= region[2] and region[3] <= n and region[3] - region[2] < n - s + 1,
              f"region is {region}")
     if "world" in expect:
-        need(bool(region) and region[1] - region[0] >= 300, f"region is {region}")
+        # no region is the file's whole area: view() resets to it
+        shown = region or meta.get("home")
+        need(bool(shown) and shown[1] - shown[0] >= 300, f"region is {region}")
     for name, value in expect.get("colour", {}).items():
         have = (after.get("colour") or {}).get(name)
         need(have is not None and _is(have, value), f"{name} is {have!r}")

@@ -1,0 +1,131 @@
+# Worked examples for the chat model: a request like the user's, and the script
+# that meets it. Only an example close to the request is given, and only when
+# the viewer accepts its script for the open file.
+#
+#   ? how it is asked | another way            one line; no field names needed
+#   the script, with slots for the open file's own names:
+#     {x} {y}    the field asked about, and a second one on the same levels
+#     {u} {v}    the wind components        {t}  a temperature on pressure levels
+#     {dim} {p1} {p2}   the level axis and two of its values
+#     {hour}     an hour of the day the steps have
+#     {lon} {lat}       the middle of the data
+#   # a note, or the whole answer when there is no script
+#   ! a script the viewer must still refuse: an example that says something
+#     cannot be done is dropped once it can
+#
+# A blank line ends an example. Do not write a question of tests/chat_eval.py
+# or of a held-out set here: what has been taught can no longer be tested.
+
+# ---- over time
+? averaged over the whole run | time mean | mean of all steps
+shade({x}.mean("time"))
+
+? peak value reached over all steps | highest over the run at each point
+shade({x}.max("time"))
+
+? departure from the time mean | anomaly from the run's average
+shade({x} - {x}.mean("time"))
+
+? averaged at one hour of the day | diurnal composite | diurnal mean at an hour
+shade({x}.sel(hour={hour}).mean("time"))
+# the hour is the one in the step labels (UTC)
+
+? mean wind speed at one hour of the day | diurnal composite of the wind speed at an hour
+um = {u}.sel(hour={hour}).mean("time")
+vm = {v}.sel(hour={hour}).mean("time")
+shade(hypot(um, vm))
+! shade(hypot({u}, {v}).sel(hour={hour}).mean("time"))
+# the speed of the mean wind; the mean of the speed cannot be drawn here
+
+? mean wind speed at one hour of the day | diurnal composite of the wind speed at an hour
+shade(hypot({u}, {v}).sel(hour={hour}).mean("time"))
+# the hour is the one in the step labels (UTC)
+
+? mean of the first few steps | average over a range of steps
+shade({x}.isel(time=slice(0, 2)).mean("time"))
+
+? time series at a point | how it changes over time at one place
+series({x}, lon={lon}, lat={lat})
+
+# ---- arithmetic
+? one field minus another | difference of two fields
+shade({x} - {y})
+
+? kelvin converted to celsius | in degrees celsius
+shade({t} - 273.15)
+
+? potential temperature on a pressure level | theta map
+shade(mpcalc.potential_temperature({dim}, {t}).sel({dim}={p1}))
+
+# ---- questions
+? location of the maximum wind speed | point with the fastest wind
+spd = hypot({u}, {v})
+spd.max()
+
+? mark the spot with the lowest value | pin the minimum on the map
+mark({x}.min())
+
+# ---- several things in one figure
+? one field shaded with another as labelled contour lines | labelled contours over shading | overlay contour lines with labels
+shade({x})
+contour({y}, colors="black", labels=True)
+
+? a single contour line at one value
+shade({x})
+contour({x}, levels=[300], colors="black")
+
+? shading with wind arrows every few points | wind vectors over a field
+shade({x})
+vectors({u}, {v}, stride=4)
+
+? wind barbs over a field
+shade({x})
+barbs({u}, {v})
+
+? grey land drawn over the ocean field | mask the land grey
+shade({x})
+land(facecolor="lightgray")
+
+? latitude longitude grid with labels | labelled grid lines
+shade({x})
+gridlines(labels=True, dlon=10, dlat=10)
+
+? with a title | title on the figure
+figure(title="My title")
+shade({x})
+
+# ---- other plots
+? filled contours instead of the map
+contourf({x})
+
+? vertical profile at a point | sounding at a place
+profile({x}, lon={lon}, lat={lat})
+
+? distribution of values | frequency of values
+hist({x})
+
+# ---- what cannot be drawn
+? difference between two levels | upper level minus lower level | inversion strength between levels | lapse rate between two levels
+! shade({x}.sel({dim}={p1}) - {x}.sel({dim}={p2}))
+# a difference between two levels cannot be drawn: one expression picks one level
+
+? difference between two times | last step minus first step | change between two steps
+! shade({x}.isel(time=-1) - {x}.isel(time=0))
+# a difference between two steps cannot be drawn: one expression picks one step
+
+? contours of a calculated field over shading | potential temperature contours over temperature
+shade({t})
+contour(mpcalc.potential_temperature({dim}, {t}), levels=10, colors="black")
+
+? contours of a calculated field over shading | potential temperature contours over temperature
+! shade({x})
+! contour(mpcalc.potential_temperature({dim}, {t}), colors="black")
+# a calculated field cannot be a contour layer here; it can be the shaded map on its own
+
+? linear trend | change per decade
+! shade({x}.trend("time"))
+# a trend cannot be drawn
+
+? running mean over several steps | smoothed in time
+! shade({x}.rolling(time=3).mean())
+# a running mean cannot be drawn; a mean over all steps or a range of steps can

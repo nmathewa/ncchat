@@ -38,10 +38,10 @@ optional; with no `key`, `$GMPAS_CHAT_KEY` is used. `think = off` asks an
 Ollama model not to reason before it answers, and caps the reply's length: a
 small model can otherwise reason for thousands of tokens over a two-line script.
 
-Every request is written down, with each reply the model gave and what became
-of it, as one JSON line in `log_path()` -- on this machine only. That file is
-what a smaller model can later be taught from. `log = off` stops it, and
-`log = <file>` moves it.
+Every request is written down once a model is configured, with each reply the
+model gave, if it was asked, and what became of it, as one JSON line in
+`log_path()` -- on this machine only. That file is what a smaller model can
+later be taught from. `log = off` stops it, and `log = <file>` moves it.
 
 Agent mode. With `agent = on` (the default, whatever the provider) the model
 may take a few steps before it answers, by calling tools the same three ways
@@ -61,6 +61,35 @@ way. The script it ends with goes through the same checker and the same single
 retry as ever, and nothing it says is evaluated. `agent = off` keeps the
 one-shot path exactly, which is also the only path for a model that cannot call
 tools. Every tool call and its result is kept in the log.
+
+A number in an answer has to come from somewhere. One that is neither in the
+request, the view or the file's description, in a run where no tool read a
+number, is sent back once; a model that keeps to it is not shown. This covers
+answers with no script: a comment beside a script is not checked.
+
+An advisor. `advisor = <model>` names a second, stronger model that the first
+one can lean on, so a small local model answers most requests and the larger
+one is asked only when it is needed:
+
+    advisor          = gpt-oss:120b
+    advisor_url      = https://ollama.com
+    advisor_key      = ...
+
+`advisor_provider`, `advisor_url` and `advisor_key` are the first model's when
+left out; a key is never sent to an address it was not given for. The model
+may ask it a question (the tool `ask_advisor`, twice a run at most), and when
+the checker has refused the model's script twice the advisor writes it
+instead. What it is sent is what the first model was: the request, the view,
+the file's description, and any number a tool has read. Its advice is text
+like any other, and its script goes through the same checker. It is also asked
+without the model's doing when the same refusal comes back twice in a run.
+
+Worked examples and past mistakes. A request close to one in the cookbook is
+sent with that example, and one like a request that went wrong before with what
+was refused then (ncchat.cookbook says how both are chosen and checked). The
+user's own examples go in `cookbook.txt` beside chat.conf; the mistakes are in
+`chat-mistakes.md` beside the log. `examples = off` and `mistakes = off` stop
+them, and `log = off` keeps no mistakes either.
 """
 
 from __future__ import annotations
@@ -80,12 +109,23 @@ CORE_API = 1
 MAX_TEXT = 500
 DEFAULT_TIMEOUT = 120.0
 _KEYS = ("provider", "url", "model", "key", "timeout", "log", "think", "agent", "steps",
-         "context")
+         "think_limit",
+         "context", "advisor", "advisor_provider", "advisor_url", "advisor_key",
+         "examples", "mistakes")
 PROVIDERS = ("ollama", "openai", "anthropic")
 _ANTHROPIC_URL = "https://api.anthropic.com"
 _ANTHROPIC_VERSION = "2023-06-01"
-#: The longest reply asked of a server that needs a limit (Anthropic's).
+#: The longest reply asked of an Ollama model that does not think first, and the
+#: room kept for one.
 MAX_REPLY_TOKENS = 2048
+#: The room kept for a model that may think first. Thinking fills the same
+#: context, and a model that runs out of it answers with nothing at all:
+#: gemma4:26b thought for 4,600 tokens over a two-line script.
+THINKING_TOKENS = 8192
+#: the same where chat.conf turns thinking on: a small model thinks longer
+LONG_THINKING_TOKENS = 16384
+#: The same for Anthropic's models, whose thinking counts toward it.
+ANTHROPIC_REPLY_TOKENS = 16000
 #: The context an Ollama model is given, in tokens, unless chat.conf says
 #: `context = N`: at least this, more when a request needs it. Ollama's own
 #: default is 4,096 in recent releases, and a prompt longer than the context
@@ -95,8 +135,13 @@ MAX_CONTEXT = 131072
 #: A prompt this full of its context is said on the terminal: it may be cut.
 CONTEXT_WARN = 0.9
 #: How many rounds of tool calls an agent run may take.
+#: seconds a local model may think before it is asked again without thinking;
+#: chat.conf's `think_limit`, where 0 means no limit
+THINK_LIMIT = 30.0
 DEFAULT_STEPS = 6
 MAX_STEPS = 20
+#: How many questions one run may put to the advisor.
+MAX_ADVICE = 2
 _ON = ("on", "yes", "true", "1")
 _OFF = ("off", "no", "false", "0")
 
@@ -108,7 +153,8 @@ class ChatError(ValueError):
     """A request that could not be turned into a script; the message says why.
 
     `kind` says which way it failed: "said" when the model answered in words
-    that it cannot, "refused" when its script was refused twice, "server"
+    that it cannot, "refused" when its script was refused twice, "unread" when
+    it kept to a number that was not read from the file, "server"
     when the model could not be reached, "no_tools" when the server refused
     the tools offered, and "request" for the rest. `status` is the server's
     HTTP status, when it answered with one.
@@ -141,7 +187,8 @@ def _log(cfg: dict, record: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # requests and replies are this user's to read, not the group's
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as out:
+        # half an emoji in a reply is not valid UTF-8; its escape is valid JSON
+        with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as out:
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError:
         pass
@@ -157,17 +204,27 @@ def config_path() -> Path:
     return Path(base).expanduser() / "gmpas" / "chat.conf"
 
 
+def _config_text(path: Path) -> str:
+    """The file as text; FileNotFoundError is the caller's to read."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ChatError(f"{path}: this is not UTF-8 text") from None
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ChatError(f"{path}: {exc.strerror}") from None
+
+
 def load_config(path=None) -> dict | None:
     """The configuration, or None when there is no file or it names nothing
     (empty, or only comments). Raises ChatError for a file that names
     something and cannot be used."""
     path = Path(path) if path else config_path()
     try:
-        text = path.read_text()
+        text = _config_text(path)
     except FileNotFoundError:
         return None
-    except OSError as exc:
-        raise ChatError(f"{path}: {exc.strerror}") from None
     out: dict = {}
     for n, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
@@ -193,13 +250,17 @@ def load_config(path=None) -> dict | None:
             raise ChatError(f"{path}: {name} is not set")
     try:
         out["timeout"] = float(out.get("timeout") or DEFAULT_TIMEOUT)
+        if not 0 < out["timeout"] < float("inf"):
+            raise ValueError
     except ValueError:
         raise ChatError(f"{path}: timeout takes a number of seconds") from None
     out["url"] = out["url"].rstrip("/")
-    named = out.get("agent", "on").lower()
-    if named not in _ON + _OFF:
-        raise ChatError(f"{path}: agent is on or off")
-    out["agent"] = named in _ON
+    for name in ("agent", "examples", "mistakes"):
+        named = out.get(name, "on").lower()
+        if named not in _ON + _OFF:
+            raise ChatError(f"{path}: {name} is on or off")
+        if name in out or name == "agent":
+            out[name] = named in _ON
     if "context" in out:
         try:
             out["context"] = int(out["context"])
@@ -208,6 +269,14 @@ def load_config(path=None) -> dict | None:
         if not 1024 <= out["context"] <= MAX_CONTEXT:
             raise ChatError(f"{path}: context is a number of tokens from 1024 to "
                             f"{MAX_CONTEXT}")
+    if "think_limit" in out:
+        try:
+            out["think_limit"] = float(out["think_limit"])
+            if not 0 <= out["think_limit"] < float("inf"):
+                raise ValueError
+        except ValueError:
+            raise ChatError(f"{path}: think_limit takes a number of seconds, "
+                            f"or 0") from None
     if "steps" in out:
         try:
             out["steps"] = int(out["steps"])
@@ -215,7 +284,102 @@ def load_config(path=None) -> dict | None:
             out["steps"] = 0
         if not 1 <= out["steps"] <= MAX_STEPS:
             raise ChatError(f"{path}: steps is a whole number from 1 to {MAX_STEPS}")
+    if not out.get("advisor"):
+        if any(out.get(f"advisor_{name}") for name in ("provider", "url", "key")):
+            raise ChatError(f"{path}: advisor is not set: name the model that advises")
+    elif out.get("advisor_provider", "ollama").lower() not in PROVIDERS:
+        raise ChatError(f"{path}: advisor_provider is one of {', '.join(PROVIDERS)}")
+    elif out.get("advisor_provider", provider).lower() != provider \
+            and not _advisor_url(out):
+        raise ChatError(f"{path}: advisor_url is not set")
     return out
+
+
+def _advisor_url(cfg: dict) -> str:
+    """The advisor's address: its own, its provider's, or the first model's."""
+    given = cfg.get("advisor_provider", "").lower()
+    return (cfg.get("advisor_url") or (_ANTHROPIC_URL if given == "anthropic" else "")
+            or ("" if given and given != cfg.get("provider", "ollama") else cfg["url"])
+            ).rstrip("/")
+
+
+def _advisor(cfg: dict) -> dict | None:
+    """The advisor's own configuration, or None when none is named. It has the
+    first model's key only at the first model's address."""
+    if not cfg.get("advisor"):
+        return None
+    url = _advisor_url(cfg)
+    provider = (cfg.get("advisor_provider") or cfg.get("provider", "ollama")).lower()
+    same = url == cfg["url"] and provider == cfg.get("provider", "ollama")
+    key = cfg.get("advisor_key") or (_key(cfg) if same else "")
+    return {"provider": provider, "url": url, "model": cfg["advisor"], "key": key,
+            "only_key": True, "timeout": cfg["timeout"],
+            **({"context": cfg["context"]} if cfg.get("context") else {})}
+
+
+MODES = ("local", "auto", "cloud")
+
+
+def _is_local(model: dict) -> bool:
+    """Whether what is sent to this model stays on this machine: an address of
+    this machine, and not a model Ollama passes on to its cloud."""
+    from urllib.parse import urlsplit
+
+    host = (urlsplit(model.get("url", "")).hostname or "").lower()
+    name = model.get("model", "").lower()
+    return (host == "localhost" or host == "::1" or host.startswith("127.")) \
+        and not name.endswith((":cloud", "-cloud"))
+
+
+def modes(cfg: dict) -> list[str]:
+    """The settings the page may offer with these models."""
+    named = [cfg] + [m for m in (_advisor(cfg),) if m]
+    local = [_is_local(m) for m in named]
+    return ["auto"] + (["local"] if any(local) else []) \
+        + (["cloud"] if not all(local) else [])
+
+
+def _in_mode(cfg: dict, mode: str) -> dict:
+    """`cfg` as the toggle asks: "local" uses only a model on this machine,
+    and no advisor elsewhere; "cloud" uses the one elsewhere; "auto", or
+    nothing, is the file as written."""
+    if mode not in ("local", "cloud"):
+        return cfg
+    advisor = _advisor(cfg)
+    want = mode == "local"
+    rest = {k: v for k, v in cfg.items()
+            if not k.startswith("advisor") and k not in ("think", "think_limit")}
+    if _is_local(cfg) == want:
+        out = {k: v for k, v in cfg.items() if not k.startswith("advisor")}
+    elif advisor and _is_local(advisor) == want:
+        out = {**rest, **advisor}
+    else:
+        raise ChatError(f"no {mode} model is named in chat.conf", kind="said")
+    return out
+
+
+def _taught(cfg: dict, text: str, meta: dict, shown, record: dict) -> str:
+    """The worked example and the past mistakes for a request, as the text
+    added to it (ncchat.cookbook); empty when none is close to it. Which ones
+    is kept in the record."""
+    from . import cookbook
+
+    examples, mistakes = [], []
+    if cfg.get("examples", True):
+        examples = cookbook.examples(text, meta, shown,
+                                     config_path().with_name("cookbook.txt"))
+        record["examples"] = [e["ask"] for e in examples]
+    if cfg.get("mistakes", True):
+        mistakes = cookbook.mistakes(_mistakes_path(cfg), text, meta, shown)
+        record["mistakes"] = [m["why"] for m in mistakes]
+    return "\n\n".join(filter(None, (cookbook.examples_block(examples),
+                                     cookbook.mistakes_block(mistakes))))
+
+
+def _mistakes_path(cfg: dict) -> Path | None:
+    """Where refused scripts are kept: beside the log, and off with it."""
+    log = log_path(cfg)
+    return log.with_name("chat-mistakes.md") if log and cfg.get("mistakes", True) else None
 
 
 def settings() -> dict:
@@ -236,6 +400,7 @@ def settings() -> dict:
     return {**out, "configured": True, "provider": cfg.get("provider", "ollama"),
             "url": _shown_url(cfg["url"]), "model": cfg["model"],
             "has_key": bool(cfg.get("key")), "agent": cfg["agent"],
+            "advisor": cfg.get("advisor", ""), "modes": modes(cfg),
             "log": str(log) if log else ""}
 
 
@@ -249,15 +414,16 @@ def save_settings(given: dict) -> dict:
 
     Only provider, url, model and key are written; every other line of the
     file (timeout, log, agent, comments) stays. An empty key keeps the one
-    the file has, and `clear_key` removes it. The file is this user's alone:
-    it may hold a key."""
+    the file has, and `clear_key` removes it; a new address drops it, and the
+    advisor's with it when the advisor has no address of its own. The file is
+    this user's alone: it may hold a key."""
     clean: dict = {}
     for name in ("provider", "url", "model", "key"):
         value = given.get(name)
         if value is None:
             continue
         if not isinstance(value, str) or len(value) > 500 or \
-                any(ord(c) < 32 or c in "\"'" for c in value):
+                any(not c.isprintable() or c in "\"'" for c in value):
             raise ChatError(f"{name}: one line of plain text, please")
         clean[name] = value.strip()
     provider = clean.get("provider") or "ollama"
@@ -273,11 +439,9 @@ def save_settings(given: dict) -> dict:
 
     path = config_path()
     try:
-        lines = path.read_text().splitlines()
+        lines = _config_text(path).splitlines()
     except FileNotFoundError:
         lines = []
-    except OSError as exc:
-        raise ChatError(f"{path}: {exc.strerror}") from None
     old: dict = {}
     kept = []
     for raw in lines:
@@ -292,6 +456,12 @@ def save_settings(given: dict) -> dict:
             and (old.get("provider") or "ollama").lower() == provider)
     key = "" if given.get("clear_key") else \
         (clean.get("key") or (old.get("key", "") if same else ""))
+    # so does the advisor's, when its address is the first model's
+    named = {raw.partition("=")[0].strip().lower() for raw in kept
+             if raw.partition("=")[2].strip().strip("\"'")}
+    if not same and "advisor_url" not in named:
+        kept = [raw for raw in kept
+                if raw.partition("=")[0].strip().lower() != "advisor_key"]
     written = [f"provider = {provider}", f"url      = {url}",
                f"model    = {clean['model']}"] + ([f"key      = {key}"] if key else [])
     text = "\n".join(written + kept).rstrip() + "\n"
@@ -299,7 +469,7 @@ def save_settings(given: dict) -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".new")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as out:
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
         out.write(text)
     try:
         load_config(tmp)                  # a file that would not load is not kept
@@ -343,7 +513,7 @@ Draw one field -- the call chooses the kind of plot:
     norm="log" (also "symlog", "power"), center=0, extend="both"
   contourf(x)   contour(x)   pcolormesh(x)   imshow(x)   hist(x)   hovmoller(x)
   series(x, lon=147.4, lat=-2.0)   profile(x, lon=147.4, lat=-2.0)
-Draw several things as one figure, in order, the first underneath:
+{HOV}Draw several things as one figure, in order, the first underneath:
   contourf(t.isel(time=0, level=3), cmap="RdBu_r", levels=[270, 280, 290])
   contour(z.isel(time=0, level=3), colors="black", levels=10)
   vectors(u.isel(time=0, level=3), v.isel(time=0, level=3), stride=4)
@@ -373,6 +543,45 @@ Draw several things as one figure, in order, the first underneath:
 {EXPRESSIONS}  Such a figure takes its
   projection from figure(projection=), not from view(proj=).
 """
+
+
+#: said only where the viewer's script takes them and a field offers the plot
+_HOV = """\
+  hovmoller(x, band=(-15, 15), lons=(120, 180), steps=(0, 100))
+    band= the latitudes averaged over, south then north; lons= west then east;
+    steps= the first and last step read (0 first, -1 last). Each is optional.
+"""
+
+#: said only with more than one file open
+_OTHER_FILES = """\
+Another open file's field is b.t2m, b being the file's id, or t2m[d=2], 2 its
+number. It is drawn only as a layer of a figure with at least one other line:
+  contourf(b.t2m)
+  coastlines()
+It is not used inside an expression, and one layer reads one file. hovmoller,
+hist, series, profile and the other plots of their own draw only the file on
+the page: there is no Hovmoller of a second file, so say that in one `# ` line.
+"""
+
+
+def _takes_hov(meta: dict) -> bool:
+    return bool(getattr(_script, "_HOV_KEYS", None)) and any(
+        "hovmoller" in (v.get("kinds") or []) for v in meta.get("variables", []))
+
+
+def _open_files(meta: dict) -> list[str]:
+    """One line for each open file, when there are several."""
+    rows = meta.get("dataset_rows") or []
+    if len(rows) < 2:
+        return []
+    info = meta.get("dataset_info") or {}
+    out = ["Open files, by number and id:"]
+    for row in rows:
+        fields = (info.get(row["id"]) or {}).get("spatial") or []
+        here = " (the file on the page)" if row["id"] == meta.get("ident") else ""
+        out.append(f"  {row['num']} {row['id']}: {row['file']}{here}; fields "
+                   + ", ".join(map(str, fields)))
+    return out
 
 
 _OVER_TIME = """\
@@ -432,9 +641,25 @@ def _field_line(v: dict) -> str:
         if v.get("level_values"):
             out += " = " + ", ".join(f"{x:g}" for x in v["level_values"]) \
                 + f" {v.get('level_units') or '(no units)'}".rstrip()
+    for key in ("standard_name", "cell_methods"):
+        if v.get(key):
+            out += f"; {key}: {_one_line(v[key])}"
     if v.get("kinds"):
         out += f"; plots: {', '.join(v['kinds'])}"
     return out
+
+
+def _one_line(value) -> str:
+    """A file's own attribute, fit for the prompt: one line, and not long."""
+    return " ".join(str(value).split())[:120]
+
+
+def _about(meta: dict) -> str:
+    """What the file says it is, from meta["attrs"] where the viewer gives it."""
+    attrs = meta.get("attrs") or {}
+    said = "; ".join(f"{key}: {_one_line(attrs[key])}"
+                     for key in ("title", "source", "institution") if attrs.get(key))
+    return f"About this file -- {said}" if said else ""
 
 
 _METPY = """\
@@ -445,6 +670,8 @@ _METPY = """\
       specific_humidity_from_dewpoint(p, td), saturation_vapor_pressure(t),
       geopotential_to_height(z), heat_index(t, rh). A pressure may be the
       level axis itself: mpcalc.potential_temperature(plev, t).
+  Geopotential height in metres is geopotential / 9.80665: z / 9.80665
+  (geopotential_to_height gives another height, the geometric one).
 """
 
 
@@ -486,7 +713,11 @@ def system_prompt(meta: dict) -> str:
         "  (No average over time on this file: say so if one is asked for.)\n"
     language = _LANGUAGE.replace("{EXPRESSIONS}", expressions) \
                         .replace("{TIME}", over_time).replace("{PICKS}", _picks(meta)) \
-                        .replace("{METPY}", _METPY if _have_metpy() else "")
+                        .replace("{METPY}", _METPY if _have_metpy() else "") \
+                        .replace("{HOV}", _HOV if _takes_hov(meta) else "")
+    about = _about(meta) + "\n" if _about(meta) else ""
+    files = _open_files(meta)
+    others = _OTHER_FILES + "\n".join(files) + "\n\n" if files else ""
     layers = "" if meta.get("layer_schema") else \
         "This file is drawn one field at a time: no layers, no winds.\n"
     return (
@@ -533,10 +764,11 @@ def system_prompt(meta: dict) -> str:
         "field the file does not hold, something not possible yet, a question "
         "not about the map. A reply with no script line is that one `# ` line.\n\n"
         f"{language}\n"
+        f"{others}"
         "The view now is given as a script: `key = value` lines for one field, "
         "draw calls for a figure of layers. To change a figure of layers, write "
         "all of its calls again with the change.\n\n"
-        f"Variables in this file:\n{variables}\n\n"
+        f"{about}Variables in this file:\n{variables}\n\n"
         f"{times}.\n{where}{layers}"
         # "auto" is left out: the model cannot know what it would pick, and on
         # a global file it is the plain map already on screen
@@ -545,6 +777,8 @@ def system_prompt(meta: dict) -> str:
 
 
 def _key(cfg: dict) -> str:
+    if cfg.get("only_key"):        # the advisor's: $GMPAS_CHAT_KEY is the first model's
+        return cfg.get("key") or ""
     return cfg.get("key") or os.environ.get("GMPAS_CHAT_KEY") or ""
 
 
@@ -569,9 +803,15 @@ def _send(cfg: dict, messages: list[dict], tools: list[dict] | None = None) -> d
     is a ChatError of kind "no_tools", so the caller can ask again without."""
     provider = cfg.get("provider", "ollama")
     url, headers, body = _request(cfg, provider, messages, tools)
+    limit = _think_limit(cfg, provider)
     try:
-        got = _post_json(cfg, url, headers, body)
+        got = _post_json({**cfg, "timeout": limit} if limit else cfg, url, headers, body)
     except ChatError as exc:
+        if limit and getattr(exc, "timed_out", False):
+            # too long at it: the same again without thinking, and no more
+            # thinking for the rest of this request
+            cfg["think"], cfg["think_cut"] = "off", True
+            return _send(cfg, messages, tools)
         if tools and exc.status == 400 and "tool" in str(exc).lower():
             raise ChatError(str(exc), "no_tools") from None
         raise
@@ -583,6 +823,16 @@ def _send(cfg: dict, messages: list[dict], tools: list[dict] | None = None) -> d
                         "server") from None
 
 
+def _think_limit(cfg: dict, provider: str) -> float | None:
+    """How long this round may think before it is asked again without, or None
+    where it is not thinking, or the whole timeout is no longer than that."""
+    think = cfg.get("think", "").lower()
+    if provider != "ollama" or not think or think in _OFF:
+        return None
+    limit = float(cfg.get("think_limit", THINK_LIMIT))
+    return limit if 0 < limit < cfg["timeout"] else None
+
+
 def _context_for(cfg: dict, messages: list[dict], tools: list[dict] | None) -> int:
     """The context to ask Ollama for: chat.conf's `context`, or enough for
     this request -- its characters over three, a rough count of tokens that
@@ -592,7 +842,9 @@ def _context_for(cfg: dict, messages: list[dict], tools: list[dict] | None) -> i
     chars = sum(len(str(m.get("content") or "")) for m in messages)
     if tools:
         chars += len(json.dumps(tools))
-    need = chars // 3 + MAX_REPLY_TOKENS
+    think = cfg.get("think", "").lower()
+    need = chars // 3 + (MAX_REPLY_TOKENS if think in _OFF else
+                         LONG_THINKING_TOKENS if think else THINKING_TOKENS)
     size = MIN_CONTEXT
     while size < need and size < MAX_CONTEXT:
         size *= 2
@@ -601,8 +853,13 @@ def _context_for(cfg: dict, messages: list[dict], tools: list[dict] | None) -> i
 
 def _check_context(got: dict, body: dict) -> None:
     """Say on the terminal when Ollama's prompt filled nearly all of the
-    context it was given: what did not fit was dropped, without an error."""
+    context it was given: what did not fit was dropped, without an error. So
+    is an answer that ran out of it, which comes back cut short or empty."""
     import sys
+
+    if isinstance(got, dict) and got.get("done_reason") == "length":
+        print(f"ncchat: {body.get('model')} ran out of room before it finished its "
+              f"answer; set a larger `context = ` in {config_path()}", file=sys.stderr)
 
     used = got.get("prompt_eval_count") if isinstance(got, dict) else None
     size = ((body.get("options") or {}).get("num_ctx")) if isinstance(body, dict) else None
@@ -622,7 +879,8 @@ def _request(cfg: dict, provider: str, messages: list[dict],
                 "system": "\n\n".join(m["content"] for m in messages
                                        if m["role"] == "system"),
                 "messages": [m for m in wire if m["role"] != "system"],
-                "max_tokens": MAX_REPLY_TOKENS, "temperature": 0}
+                # no temperature: current Claude models refuse a request with one
+                "max_tokens": ANTHROPIC_REPLY_TOKENS}
         headers = {"x-api-key": key, "anthropic-version": _ANTHROPIC_VERSION}
         url = cfg["url"] + "/v1/messages"
     elif provider == "openai":
@@ -650,18 +908,23 @@ def _request(cfg: dict, provider: str, messages: list[dict],
 
 def _answer(provider: str, got: dict) -> dict:
     """{"text", "calls"} from one provider's answer. A missing part raises
-    KeyError, IndexError or TypeError, which `_send` reports."""
+    KeyError, IndexError or TypeError, which `_send` reports. A tool's name is
+    text whatever was sent, for `_run_tool` to refuse."""
     if provider == "anthropic":
         blocks = got["content"]
         return {"text": "".join(b.get("text", "") for b in blocks
                                 if b.get("type") == "text"),
-                "calls": [{"id": b["id"], "name": b["name"], "args": b.get("input", {})}
+                "calls": [{"id": b["id"], "name": str(b["name"]),
+                           "args": b.get("input", {})}
                           for b in blocks if b.get("type") == "tool_use"]}
     message = got["choices"][0]["message"] if provider == "openai" else got["message"]
-    calls = [{"id": c.get("id") or f"call_{i}", "name": c["function"]["name"],
+    calls = [{"id": c.get("id") or f"call_{i}", "name": str(c["function"]["name"]),
               "args": c["function"].get("arguments") or {}}
              for i, c in enumerate(message.get("tool_calls") or [])]
-    return {"text": message.get("content") or "", "calls": calls}
+    text = message.get("content") or ""
+    if not isinstance(text, str):
+        raise TypeError("the reply is not text")
+    return {"text": text, "calls": calls}
 
 
 #: Answers worth asking again, after a pause: busy, or failing for a moment.
@@ -672,37 +935,51 @@ _PAUSES = (1.0, 3.0)
 
 def _post_json(cfg: dict, url: str, headers: dict, body: dict) -> dict:
     """POST `body` as JSON and read the JSON answer; any failure is a ChatError.
-    A busy or briefly failing server is asked again, twice at most."""
+    A busy or briefly failing server is asked again, twice at most. The key
+    goes to `url` alone: not on to where a redirect points, nor into a message."""
     import urllib.error
     import urllib.request
+
+    key = _key(cfg)
+
+    def shown(said: str) -> str:
+        return _shown_url(said.replace(key, "<key>") if key else said)
 
     data = json.dumps(body).encode()
     for pause in (*_PAUSES, None):
         req = urllib.request.Request(url, data=data, method="POST",
-                                     headers={"Content-Type": "application/json",
-                                              **headers})
+                                     headers={"Content-Type": "application/json"})
+        for name, value in headers.items():
+            req.add_unredirected_header(name, value)
         try:
             with urllib.request.urlopen(req, timeout=cfg["timeout"]) as got:
+                if got.geturl() != url:
+                    raise ChatError(f"the model server sends requests on to "
+                                    f"{shown(got.geturl())}; if that is right, give "
+                                    f"that server's address as url", "server")
                 return json.loads(got.read())
+        except ChatError:
+            raise
         except urllib.error.HTTPError as exc:
             if exc.code in _AGAIN and pause is not None:
                 wait = exc.headers.get("Retry-After", "") if exc.headers else ""
                 time.sleep(min(float(wait), 10.0) if wait.isdigit() else pause)
                 continue
-            said = exc.read().decode("utf-8", "replace")[:300]
+            said = exc.read().decode("utf-8", "replace")
             try:
                 err = json.loads(said).get("error", said)
                 said = err.get("message", said) if isinstance(err, dict) else str(err)
             except (ValueError, AttributeError):
                 pass
-            raise ChatError(f"the model server answered {exc.code}: {_shown_url(said)}",
+            raise ChatError(f"the model server answered {exc.code}: {shown(said)[:300]}",
                             "server", status=exc.code) from None
         except ValueError:
             raise ChatError("the model server's answer was not JSON", "server") from None
         except Exception as exc:                 # no route, refused, timed out
-            raise ChatError(f"no answer from the model server at "
-                            f"{_shown_url(cfg['url'])}: {_shown_url(str(exc))}",
-                            "server") from None
+            failed = ChatError(f"no answer from the model server at "
+                               f"{shown(cfg['url'])}: {shown(str(exc))}", "server")
+            failed.timed_out = isinstance(getattr(exc, "reason", exc), TimeoutError)
+            raise failed from None
     raise AssertionError("unreachable")
 
 
@@ -770,8 +1047,10 @@ NUMBER_TOOLS = {
 
 #: said with every number: a small model otherwise goes on to write a script
 #: for what it has just been told
-_SAY_IT = ("\nIf this is what was asked, finish now: reply with one line starting "
-           "`# ` that says it, and no script.")
+_SAY_IT = ("\nIf the request only asks for this number, finish now: reply with one "
+           "line starting `# ` that says it, and no script. If it also asks to change "
+           "the map (zoom, draw, mark, set a colour range or a level), that is not done "
+           "yet: write the script that uses the number.")
 
 
 def _number_tools(viewer) -> list[dict]:
@@ -806,7 +1085,7 @@ def _args(value) -> dict:
     if isinstance(value, str):
         try:
             value = json.loads(value or "{}")
-        except ValueError:
+        except (ValueError, RecursionError):
             raise ValueError("the arguments were not JSON") from None
     if not isinstance(value, dict):
         raise ValueError("the arguments were not an object")
@@ -815,7 +1094,8 @@ def _args(value) -> dict:
 
 def _describe_file(meta: dict) -> str:
     """The file `meta` describes, in words: what describe_file answers."""
-    out = ["Fields:", *(_field_line(v) for v in meta.get("variables", []))]
+    out = [*filter(None, [_about(meta)]), "Fields:",
+           *(_field_line(v) for v in meta.get("variables", []))]
     labels = meta.get("labels") or []
     steps = meta.get("steps", len(labels))
     times = f"{steps} time step(s) on {meta.get('time_dim') or 'time'}, " \
@@ -833,7 +1113,7 @@ def _describe_file(meta: dict) -> str:
     projections = [p for p in meta.get("projections") or [] if p != "auto"]
     out.append(f"Projections: {', '.join(projections) or 'none'}")
     out.append(f"Palettes: {', '.join(meta.get('cmaps') or [])}")
-    return "\n".join(out)
+    return "\n".join(out + _open_files(meta))
 
 
 def _summary(state: dict, meta: dict) -> str:
@@ -866,6 +1146,39 @@ def _summary(state: dict, meta: dict) -> str:
     return "\n".join(out) or "nothing is changed"
 
 
+_LEVEL_LINE = re.compile(r"^([ \t]*level[ \t]*=[ \t]*)(\d+)[ \t]*$", re.M)
+
+
+def _by_value(written: str, meta: dict, shown) -> str:
+    """`level = 500` on fields that have no level number 500, but do have a
+    level of 500 hPa (or 500 Pa): the line with its unit, which the viewer
+    reads as the value. A number that is a level number is left as one."""
+    hit = _LEVEL_LINE.search(written)
+    if not hit:
+        return written
+    n = int(hit[2])
+    fields = {v["name"]: v for v in meta.get("variables", [])}
+    words = re.findall(r"[A-Za-z_]\w*", "\n".join(
+        line for line in written.splitlines() if not line.lstrip().startswith("#")))
+    used = [fields[w] for w in words if w in fields and fields[w].get("levels", 1) > 1] \
+        or [fields[w] for w in (shown,) if w in fields]
+    units = set()
+    for field in used:
+        unit = (field.get("level_units") or "").strip().lower()
+        values = field.get("level_values") or []
+        if n < field.get("levels", 1) or unit not in ("hpa", "mb", "mbar", "pa"):
+            return written
+        if n in values:
+            units.add("Pa" if unit == "pa" else "hPa")
+        elif unit == "pa" and n * 100 in values:
+            units.add("hPa")
+        else:
+            return written
+    if len(units) != 1:
+        return written
+    return _LEVEL_LINE.sub(rf"\g<1>{n} {units.pop()}", written)
+
+
 def _check_script(text, meta: dict, shown) -> str:
     """check_script: the script read the way the page reads it."""
     if not isinstance(text, str):
@@ -874,7 +1187,7 @@ def _check_script(text, meta: dict, shown) -> str:
     if not written.strip():
         return "refused: there is no script line in that"
     try:
-        written, state = _script.read(written, meta, shown)
+        written, state = _script.read(_by_value(written, meta, shown), meta, shown)
         _fits(state, shown, meta)
     except _script.ScriptError as exc:
         return f"refused: {exc}"
@@ -1006,9 +1319,67 @@ def _run_tool(call: dict, meta: dict, shown, current: str = "", viewer=None) -> 
            f"{', '.join(t['name'] for t in _offered(viewer))}"
 
 
-def _offered(viewer) -> list[dict]:
-    """The tools of one run: the three every run has, and the viewer's numbers."""
-    return TOOLS[:-1] + _number_tools(viewer) + TOOLS[-1:]
+ADVISOR_TOOL = {
+    "name": "ask_advisor",
+    "description": "Ask a more capable model for help. It sees the request, the file's "
+                   "description and what the tools have said so far.",
+    "parameters": {"type": "object", "required": ["question"], "properties": {
+        "question": {"type": "string", "description": "what you are unsure of"}}}}
+
+_ADVISOR_PROMPT = (
+    "ask_advisor puts a question to a more capable model. Ask it before you answer "
+    "when the request is unclear to you, when a script was refused and you do not see "
+    "why, or when you are about to say that something cannot be done. Do not ask it "
+    "about a plain request. Check a script it gives you with check_script.\n")
+
+#: added to the second refusal, for the advisor that takes over: a request the
+#: language cannot meet is refused however often it is written again
+_TAKE_OVER = (
+    " Two scripts have been refused, so the approach may be wrong, not only the "
+    "spelling. Use only forms shown above. If the language has no form for this "
+    "request, do not write a script: reply with one line starting `# ` that says "
+    "what cannot be done and why.")
+
+_ADVISE = (
+    "\n\nYou are not answering the user yourself: a smaller model is, and it asks for "
+    "your advice. Everything above is what it was told, and the rules above hold for "
+    "the script it has to write. Answer its question in a few sentences; where a "
+    "script is the answer, give the exact lines. It does whatever you mention, so "
+    "mention one way only, with no conditions and no alternatives. If the request "
+    "cannot be met, say that and why, and nothing else. Use only numbers the tools "
+    "have given.\n")
+
+
+def _offered(viewer, advised: bool = False) -> list[dict]:
+    """The tools of one run: the three every run has, the viewer's numbers, and
+    the advisor where one is named."""
+    return TOOLS[:-1] + _number_tools(viewer) + [ADVISOR_TOOL] * advised + TOOLS[-1:]
+
+
+def _advice(cfg: dict, args, messages: list[dict], log: list[dict]) -> str:
+    """What the advisor says to a question, or why there is no advice. It is
+    sent the conversation as the first model has it, with the tool calls so
+    far written out, so any provider's model can read another's."""
+    advisor = _advisor(cfg)
+    if sum(t.get("tool") == "ask_advisor" for t in log) >= MAX_ADVICE:
+        return "error: the advisor has been asked enough; finish with what you have"
+    try:
+        question = _args(args).get("question")
+    except ValueError as exc:
+        return f"error: {exc}"
+    if not isinstance(question, str) or not question.strip():
+        return "error: question is what to ask"
+    done = "\n".join(f"- {t['tool']}({json.dumps(t['args'], ensure_ascii=False)}): "
+                     f"{t['result']}" for t in log if "result" in t)
+    work = [dict(m) for m in messages]
+    work[0]["content"] += _ADVISE
+    work[-1]["content"] += (f"\n\nTools called so far:\n{done}" if done else "") + \
+        f"\n\nThe smaller model asks you: {question.strip()}"
+    try:
+        said = _send(advisor, work)["text"].strip()
+    except ChatError as exc:
+        return f"error: no advice: {exc}"
+    return f"The advisor says:\n{said}" if said else "error: the advisor said nothing"
 
 
 def _tool_list(provider: str, tools: list[dict]) -> list[dict]:
@@ -1076,16 +1447,32 @@ def _agent(cfg: dict, messages: list[dict], meta: dict, record: dict, shown,
            current: str = "", viewer=None, talk=_talk) -> str | None:
     """Let the model call tools until it ends the run: its final reply, as
     text, or None when it was still calling tools after `steps` rounds."""
+    facts = _facts(meta, messages)
+
+    def made_up(reply: str) -> str:
+        """What to tell a model whose answer has a number nobody read, once."""
+        found = [] if "unread" in record else _unread(reply, facts, record)
+        if not found:
+            return ""
+        record["unread"] = found
+        return _NOT_READ.format(numbers=", ".join(found), how=(
+            f"Read it with {' or '.join(names)}. " if names else ""))
+
     work = [dict(m) for m in messages]
-    tools = _offered(viewer)
+    tools = _offered(viewer, bool(cfg.get("advisor")))
     names = [t["name"] for t in _number_tools(viewer)]
     if "box_stats" in names:
         work[0]["content"] = work[0]["content"].replace(_NO_AVERAGE, _NO_AVERAGE_MAP)
     work[0]["content"] += _AGENT_PROMPT
     if names:
         work[0]["content"] += _NUMBERS_PROMPT.format(names=", ".join(names))
+    told = [dict(m) for m in work]
+    if cfg.get("advisor"):
+        work[0]["content"] += _ADVISOR_PROMPT
     log = record["tools"] = []
     nudged = False
+    refusals: set[str] = set()
+    stepped_in = False
     for turn in range(1, cfg.get("steps", DEFAULT_STEPS) + 1):
         got = talk(cfg, work, tools)
         if not got["calls"] and not got["text"].strip():
@@ -1102,6 +1489,10 @@ def _agent(cfg: dict, messages: list[dict], meta: dict, record: dict, shown,
                      {"role": "user", "content": _NUDGE_AGENT}]
             continue
         if not got["calls"]:
+            if told_off := made_up(got["text"]):
+                work += [{"role": "assistant", "content": got["text"]},
+                         {"role": "user", "content": told_off}]
+                continue
             return got["text"]
         for call in got["calls"]:
             try:
@@ -1119,12 +1510,28 @@ def _agent(cfg: dict, messages: list[dict], meta: dict, record: dict, shown,
                 except ValueError as exc:
                     result = f"error: {exc}"
                 else:
-                    log.append({"turn": turn, "tool": "apply", "args": call["args"]})
-                    return reply
+                    if not (told_off := made_up(reply)):
+                        log.append({"turn": turn, "tool": "apply", "args": call["args"]})
+                        return reply
+                    result = f"error: {told_off}"
+            elif call["name"] == "ask_advisor" and cfg.get("advisor"):
+                result = _advice(cfg, call["args"], told, log)
             else:
                 result = _run_tool(call, meta, shown, current, viewer)
             log.append({"turn": turn, "tool": call["name"], "args": call["args"],
                         "result": result})
+            if call["name"] == "check_script" and result.startswith("refused"):
+                if result in refusals and cfg.get("advisor") and not stepped_in:
+                    # the same refusal twice: small models seldom ask by themselves
+                    stepped_in = True
+                    question = {"question": f"My script was {result}\nThis came back "
+                                            "twice. What exactly should I write?"}
+                    advice = _advice(cfg, question, told, log)
+                    log.append({"turn": turn, "tool": "ask_advisor", "args": question,
+                                "result": advice, "by_itself": True})
+                    if not advice.startswith("error: "):
+                        result += "\n\n" + advice
+                refusals.add(result)
             work.append({"role": "tool", "id": call["id"], "name": call["name"],
                          "content": result})
     return None
@@ -1136,6 +1543,50 @@ _NUDGE_AGENT = ("That describes what you will do, but does nothing yet. Write th
 _NUDGE = ("That describes what you will do, but does nothing yet. Reply with the "
           "script lines now, or with one line starting `# ` that says why there "
           "is no script.")
+
+
+#: a number in a reply; "2D" and "t2m" are words
+_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?:e[+-]?\d+)?(?![\d]|-?d\b)"
+                     r"(?!\s+(?:levels?|(?:time )?steps?|times|fields?|layers?|lines?)\b)",
+                     re.I)
+
+
+def _facts(meta: dict, messages: list[dict]) -> str:
+    """What the model was given that a number may come from: the file, the
+    conversation, the view. Not the language's own examples."""
+    return "\n".join([_describe_file(meta), *map(str, meta.get("labels") or []), "273.15",
+                      *(m["content"] for m in messages if m["role"] != "system")])
+
+
+def _unread(reply: str, facts: str, record: dict) -> list[str]:
+    """The numbers in an answer with no script that nobody read: not among
+    `facts`, in a run where no number tool gave one. A value a tool did give
+    may be rounded, converted or subtracted, so then all are taken."""
+    if any(line[0] not in "#!" for line in script_of(reply).splitlines()):
+        return []
+    tools = {t["name"] for t in NUMBER_TOOLS.values()}
+    if any(t.get("tool") in tools and not str(t.get("result")).startswith("error: ")
+           for t in record.get("tools", [])):
+        return []
+
+    def numbers(text):
+        return _NUMBER.findall(re.sub(r"(?<=\d),(?=\d{3}\b)", "", text))
+
+    given = {float(n) for n in numbers(facts)}
+    known = given | {k * 100 for k in given} | {k / 100 for k in given}       # Pa, hPa
+
+    def told(said: str) -> bool:
+        n = float(said)
+        places = len(said.partition(".")[2]) if "e" not in said.lower() else 9
+        return any(abs(n - k) <= 1e-9 * max(1.0, k) for k in known) \
+            or any(round(k, places) == n for k in given)
+
+    return [n for n in numbers(reply) if not told(n)]
+
+
+_NOT_READ = ("No tool gave you this number: {numbers}. Never state a value you have not "
+             "read from the file. {how}Otherwise reply with one line starting `# ` that "
+             "says it cannot be answered here, with no number in it.")
 
 
 def _only_describes(reply: str) -> bool:
@@ -1172,11 +1623,12 @@ MAX_HISTORY = 6
 
 
 def ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
-        post=_post, history=None, record: dict | None = None, viewer=None) -> dict:
+        post=_post, history=None, record: dict | None = None, viewer=None,
+        mode: str = "") -> dict:
     """See `_ask`. The answer also carries "ran": the data the view reads
     once the script is applied, as xarray code (the viewer's transcript), so the
     user sees what was done in the language it follows."""
-    got = _ask(text, meta, current, cfg, post, history, record, viewer)
+    got = _ask(text, meta, current, cfg, post, history, record, viewer, mode)
     ran = _ran(current, got["state"], meta)
     if ran:
         got["ran"] = ran
@@ -1203,7 +1655,8 @@ def _ran(current: str, state: dict, meta: dict) -> str:
 
 
 def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
-         post=_post, history=None, record: dict | None = None, viewer=None) -> dict:
+         post=_post, history=None, record: dict | None = None, viewer=None,
+         mode: str = "") -> dict:
     """The script for `text`, checked against the file `meta` describes.
 
     `current` is the view on screen, as a script, so a request such as
@@ -1224,16 +1677,30 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
         raise ChatError("ask for a view in a sentence")
     if len(text) > MAX_TEXT:
         raise ChatError(f"a request is at most {MAX_TEXT} characters")
-    direct = _direct(text, meta, current)
-    if direct is not None:
-        return direct
-    parsed, unread = _parsed(text, meta, current)
-    if parsed is not None:
-        if record is not None:
-            record.update({"request": text, "parsed": True, "script": parsed["script"]})
-        return parsed
+    got, unread = _direct(text, meta, current), []
+    if got is None:
+        got = _by_code(text, meta, current, history, viewer)
+    if got is None:
+        got, unread = _parsed(text, meta, current)
+    if got is not None:
+        record = record if record is not None else {}
+        record.update({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                       "file": meta.get("file"), "request": text, "view": current.strip(),
+                       "parsed" if got.get("parsed") else "direct": True,
+                       "script": got["script"]})
+        try:
+            cfg = load_config() if cfg is None else cfg
+        except ChatError:
+            cfg = None                  # whether it wants a log cannot be read
+        if cfg is not None:
+            _log(cfg, record)
+        return got
+    # asked before any model: a click then needs none
+    _ask_which(text, meta, current)
     if cfg is None:
         cfg = load_config()
+    if cfg is not None:
+        cfg = _in_mode(cfg, mode)
     if cfg is None:
         # with no model, the requests ncchat reads itself are still answered
         raise ChatError(f"ncchat could not read this itself ({'; '.join(unread)}), and "
@@ -1241,7 +1708,9 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
                         f"below", kind="said")
     asked = text if not current.strip() else \
         f"The view now:\n{current.strip()}\n\nRequest: {text}"
-    for named in (_named_places(text), _named_levels(text, meta), _named_features(text)):
+    for named in (_named_places(text), _named_levels(text, meta),
+                  _named_features(text, meta), _named_fields(text, meta),
+                  _named_view(text, meta)):
         if named:
             asked += "\n\n" + named
     messages = [{"role": "system", "content": system_prompt(meta)}]
@@ -1252,15 +1721,20 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
         messages += [{"role": "user", "content": turn["request"][:MAX_TEXT]},
                      {"role": "assistant", "content": turn["reply"][:2000]}]
     messages.append({"role": "user", "content": asked})
+    cfg = dict(cfg)
     record = record if record is not None else {}
+    shown = _shown(current, meta)
+    taught = _taught(cfg, text, meta, shown, record)
+    if taught:
+        messages[-1]["content"] += "\n\n" + taught
     record.update({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "model": cfg["model"],
                    "provider": cfg.get("provider", "ollama"),
                    "file": meta.get("file"), "request": text, "view": current.strip(),
                    "system": messages[0]["content"],
                    "history": said[-MAX_HISTORY:], "rounds": []})
-    shown = _shown(current, meta)
+    real = post is _post                     # not a stand-in for the model
     try:
-        if cfg.get("agent") and post is _post:
+        if cfg.get("agent") and real:
             record["agent"] = True
             try:
                 reply = _agent(cfg, messages, meta, record, shown, current, viewer)
@@ -1272,17 +1746,44 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
             if reply is not None:
                 # the run's last word is the first reply; a retry is one-shot
                 first = [reply]
-                return _rounds(cfg, messages, meta,
-                               lambda c, m: first.pop(0) if first else _post(c, m),
-                               record, shown)
-            if "no_tools" not in record:
+
+                def post(c, m):
+                    return first.pop(0) if first else _post(c, m)
+            elif "no_tools" not in record:
                 record["exhausted"] = True   # out of steps: ask the one-shot way
-        return _rounds(cfg, messages, meta, post, record, shown)
+        try:
+            return _rounds(cfg, messages, meta, post, record, shown,
+                           any(t.get("nudge") for t in record.get("tools", [])))
+        except ChatError as exc:
+            advisor = _advisor(cfg) if real else None
+            if exc.kind != "refused" or advisor is None:
+                raise
+            # refused twice: the advisor writes it, from the same conversation,
+            # the refusals included. If it cannot, the refusal stands
+            record["advisor"] = advisor["model"]
+            messages[-1]["content"] += _TAKE_OVER
+            try:
+                got = _rounds(advisor, messages, meta, _post, record, shown)
+            except ChatError as also:
+                if also.kind == "said":
+                    raise
+                record["advisor_error"] = str(also)
+                raise exc from None
+            return {**got, "by": advisor["model"]}
     except ChatError as exc:
         record["error"], record["outcome"] = str(exc), exc.kind
         raise
     finally:
+        if cfg.get("think_cut"):
+            record["think_cut"] = True
         _log(cfg, record)
+        _remember(cfg, record)
+
+
+def _remember(cfg: dict, record: dict) -> None:
+    from . import cookbook
+
+    cookbook.remember(_mistakes_path(cfg), record)
 
 
 def _named_places(text: str) -> str:
@@ -1291,8 +1792,16 @@ def _named_places(text: str) -> str:
     from ._host import places
 
     lines = []
-    for name, found in places.find(text):
-        if len(found) == 1:
+    named = list(places.find(text))
+    aside = [n for n, f in named if len(f) == 1 and _beside(text, n, f[0])]
+    for name, found in named:
+        beside = _beside(text, name, found[0]) if len(found) == 1 else ""
+        if beside:
+            lines.append(beside)
+        elif aside and len(found) == 1 and re.search(r"\((ocean|sea)\)", found[0][1]):
+            lines.append(f'  "{name}" is meant only where it is beside "{aside[0]}": '
+                         f"use that box, not the whole of it")
+        elif len(found) == 1:
             box, label = found[0]
             lines.append(f'  "{name}" is {label}: view(region="{name}") = '
                          + ", ".join(f"{v:g}" for v in box))
@@ -1304,6 +1813,137 @@ def _named_places(text: str) -> str:
         if lines else ""
 
 
+def _beside(text: str, name: str, found: tuple) -> str:
+    """"south of Australia" is not Australia: the fact that says so, with a box
+    next to the place, or "" when the request does not put it that way. "In
+    the south of France" is a part of France, and is left to the model."""
+    hit = re.search(r"\b(?<!in the )(north|south|east|west)(?:\s+coast)?\s+(?:of|from)"
+                    rf"\s+(?:the\s+)?{re.escape(name)}\b", text, re.I)
+    if not hit:
+        return ""
+    side = hit[1].lower()
+    (w, e, s, n), label = found
+    far = 25 if side in ("north", "south") else 20
+    box = {"south": (w, e, max(-90, s - far), s), "north": (w, e, n, min(90, n + far)),
+           "west": (w - far, w, s, n), "east": (e, e + far, s, n)}[side]
+    return (f'  "{hit[0]}" is beyond the {side} edge of {label}, not {label} itself: '
+            f"for example view(region=({', '.join(f'{v:g}' for v in box)})). A sea or "
+            f"ocean named with it means only the part there, not its whole box")
+
+
+#: "12 colour steps", "8 discrete bands"
+_STEPS_SAID = re.compile(r"\b(\d{1,3})\s+(?:discrete\s+)?(?:colou?r\s+)?"
+                         r"(?:steps|bands|colou?rs)\b", re.I)
+
+
+#: words too general to point at one field by themselves
+_GENERAL = set("""sea ocean land surface level mean total layer water air height
+temperature pressure rate flux depth top bottom maximum minimum value map field
+zonal meridional northward eastward area fraction""".split())
+
+
+def _named_fields(text: str, meta: dict) -> str:
+    """The fields a request's words point at, where only one field fits them:
+    "mixed layer depth" is h_oml. A guess the words do not settle is not made."""
+    from ._host import places
+    from .parse import ABBREV, SAME, STOP, _norm, _words, best_field
+
+    said = text.lower()
+    for name, _ in places.find(text):
+        said = said.replace(name.lower(), " , ")
+    lines, used = [], set()
+    words = _norm(said).split()
+    for size in range(min(6, len(words)), 0, -1):
+        for i in range(len(words) - size + 1):
+            span = words[i:i + size]
+            if used & set(range(i, i + size)) or span[0] in STOP or span[-1] in STOP:
+                continue
+            if size == 1 and (span[0] in _GENERAL or len(span[0]) < 3):
+                continue
+            name = best_field(" ".join(span), meta)
+            # one word alone is taken on a loose spelling only when it is long:
+            # "temprature" is temperature, but "around" is not ground
+            if name and size == 1 and len(span[0]) < 8 and span[0] not in ABBREV:
+                label = next(v.get("label", "") for v in meta["variables"]
+                             if v["name"] == name)
+                exact = {name.lower(), *_words(_norm(label))}
+                if SAME.get(span[0], span[0]) not in exact:
+                    name = None
+            if name:
+                used.update(range(i, i + size))
+                if " ".join(span) != name.lower():
+                    lines.append(f'  "{" ".join(span)}" is the field {name}')
+    return ("Fields the request's words fit (check they are what is meant):\n"
+            + "\n".join(lines)) if lines else ""
+
+
+_DEG = r"(\d{1,3}(?:\.\d+)?)\s*(?:deg(?:rees)?|°)?\s*"
+#: "60E-100E, 0-30N"
+_BOX_SAID = re.compile(rf"{_DEG}([EW])?\s*(?:to|-|–)\s*{_DEG}([EW])\b\s*[,;]?\s*"
+                       rf"(?:and\s+)?{_DEG}([NS])?\s*(?:to|-|–)\s*{_DEG}([NS])\b", re.I)
+#: a colour range: "0 to 3 m", "range 10-40"
+_COLOUR_SAID = re.compile(
+    r"(?:\b(?:range|from|between|scale)\s+(-?\d+(?:\.\d+)?)\s*(?:to|-|–|and)\s*"
+    r"(-?\d+(?:\.\d+)?))|(?:(?<![\w.])(-?\d+(?:\.\d+)?)\s*(?:to|-|–)\s*"
+    r"(\d+(?:\.\d+)?)\s*(?:m|mm|k|m/s|°c|degc)(?![\w/]))", re.I)
+
+
+def _named_view(text: str, meta: dict) -> str:
+    """Projections, coordinates, colour ranges and units said in words, as the
+    lines that do them."""
+    from ._host import places
+
+    lines = []
+    low = text.lower()
+    have = meta.get("projections") or []
+
+    def proj(name, more=""):
+        if name in have or name == "lonlat":
+            lines.append(f'  the projection asked for is view(proj="{name}"{more})')
+
+    if re.search(r"\b(orthographic|globe view|(?:on|as) a globe)\b", low):
+        centre = ""
+        found = places.find(text)
+        if len(found) == 1 and len(found[0][1]) == 1:
+            w, e, s, n = found[0][1][0][0]
+            centre = f", lon0={(w + e) / 2:.0f}, lat0={(s + n) / 2:.0f}"
+        if re.search(r"\bsouth pole\b", low):
+            centre = ", lon0=0, lat0=-90"
+        proj("Orthographic", centre)
+    elif re.search(r"\b(south pol(?:e|ar)|antarctic(?:a)? (?:stereo|view))", low):
+        proj("SouthPolarStereo")
+    elif re.search(r"\b(north pol(?:e|ar)|ar[c]?tic (?:stereo|view))", low):
+        proj("NorthPolarStereo")
+    if "lambert" in low:
+        proj("LambertConformal")
+    centred = re.search(r"\bcent(?:re|er)(?:d)?\b[^.;]{0,12}?\b(\d{1,3})\s*([ew])\b", low)
+    for name in ("Robinson", "Mollweide", "EqualEarth", "Mercator"):
+        if name.lower() in low and centred:
+            lon = int(centred[1]) * (-1 if centred[2] == "w" else 1)
+            proj(name, f", lon0={lon}")
+    if re.search(r"\b(plain|flat|normal|regular)\b[\w\s-]{0,12}\b(map|lat[ -]?lon)|"
+                 r"\bback to\b[\w\s]{0,10}\blat[ -]?lon", low):
+        proj("lonlat")
+
+    hit = _BOX_SAID.search(text)
+    if hit:
+        def signed(value, side, other):
+            return -float(value) if (side or other).lower() in ("w", "s") else float(value)
+
+        w, e = signed(hit[1], hit[2], hit[4]), signed(hit[3], hit[4], hit[4])
+        so, no = signed(hit[5], hit[6], hit[8]), signed(hit[7], hit[8], hit[8])
+        lines.append(f'  "{hit[0]}" is view(region=({w:g}, {e:g}, {so:g}, {no:g}))')
+    else:
+        hit = _COLOUR_SAID.search(text)
+        if hit:
+            lo, hi = hit[1] or hit[3], hit[2] or hit[4]
+            lines.append(f'  "{hit[0]}" is the colour range: vmin = {lo} and vmax = {hi}')
+    if re.search(r"\b(celsius|centigrade|degc|deg c)\b|°c\b|\bin c\b", low):
+        lines.append("  Celsius is the field minus 273.15, for a field in K: "
+                     "`var = <field> - 273.15`, and any range is then in °C")
+    return ("Said in the request, as script:\n" + "\n".join(lines)) if lines else ""
+
+
 #: State or province boundaries asked for in words: "state borders" reads
 #: as borders() to a model, which draws only the lines between countries.
 _STATES_SAID = re.compile(r"\b(state|states|province|provinces|provincial|county|"
@@ -1311,14 +1951,23 @@ _STATES_SAID = re.compile(r"\b(state|states|province|provinces|provincial|county
                           r"borders|boundary|boundaries|lines|outlines)\b", re.I)
 
 
-def _named_features(text: str) -> str:
-    """The map features a request names that a model mistakes for another,
-    said as the call that draws them."""
+def _named_features(text: str, meta: dict) -> str:
+    """What a request names that a model mistakes for something else, said as
+    the line that does it."""
+    lines = []
     hit = _STATES_SAID.search(text)
-    if not hit:
-        return ""
-    return (f'Map features named in the request:\n  "{hit[0]}" is states(), the '
-            f"lines between states and provinces; borders() is only between countries")
+    if hit:
+        lines.append(f'  "{hit[0]}" is states(), the lines between states and '
+                     f"provinces; borders() is only between countries")
+    hit = re.search(r"\bequal[- ]area\b", text, re.I)
+    if hit and "EqualEarth" in (meta.get("projections") or []):
+        lines.append(f'  "{hit[0]}" is view(proj="EqualEarth"); Robinson is not '
+                     f"equal-area")
+    hit = _STEPS_SAID.search(text)
+    if hit:
+        lines.append(f'  "{hit[0]}" is the line `levels = {hit[1]}`, which keeps the '
+                     f"palette")
+    return ("Named in the request:\n" + "\n".join(lines)) if lines else ""
 
 
 #: A pressure in a request: a number and its unit, or a bare number that is
@@ -1379,13 +2028,57 @@ def _direct(text: str, meta: dict, current: str) -> dict | None:
     comment alone still goes to the model."""
     shown = _shown(current, meta)
     try:
-        written, state = _script.read(text, meta, shown)
+        written, state = _script.read(_by_value(text, meta, shown), meta, shown)
         _fits(state, shown, meta)
     except _script.ScriptError:
         return None
     if not state:
         return None
     return {"script": _noted(written, state), "state": state, "direct": True}
+
+
+def _checked(script: str, meta: dict, current: str) -> str | None:
+    """`script` as it is applied, or None where the checker refuses it."""
+    shown = _shown(current, meta)
+    try:
+        written, state = _script.read(script, meta, shown)
+        _fits(state, shown, meta)
+    except _script.ScriptError:
+        return None
+    return _noted(written, state) if state else None
+
+
+def _by_code(text: str, meta: dict, current: str, history, viewer) -> dict | None:
+    """Undo, what cannot be done, and going to where a field is largest
+    (ncchat.direct): applied with no model, or None."""
+    from . import direct
+
+    said = direct.cannot(text)
+    if said:
+        raise ChatError(said, "said")
+    for script in (direct.undo(text, current, history),
+                   direct.go_to(text, meta, current, _shown(current, meta), viewer)):
+        written = script and _checked(script, meta, current)
+        if written:
+            _, state = _script.read(written, meta, _shown(current, meta))
+            return {"script": written, "state": state, "direct": True, "parsed": True}
+    return None
+
+
+def _ask_which(text: str, meta: dict, current: str) -> None:
+    """Raises ChatError, kind "choose", when the request is clear but for one
+    word or name that fits several things."""
+    from . import direct
+
+    def read(said: str) -> str | None:
+        got = _parsed(said, meta, current)[0]
+        return got and got["script"]
+
+    found = direct.choices(text, meta, read)
+    if found:
+        failed = ChatError(found[0], "choose")
+        failed.choices = found[1]
+        raise failed
 
 
 def _parsed(text: str, meta: dict, current: str) -> tuple[dict | None, list[str]]:
@@ -1431,7 +2124,8 @@ def _fits(state: dict, shown, meta: dict) -> None:
     if lev >= count:
         raise _script.ScriptError(
             f"level: {lev} is outside {shown}'s {count} level(s), numbered from 0; "
-            f"a level by its value is {shown}.sel(level={lev})")
+            f"a level by its value is "
+            f"{shown}.sel({fields[shown].get('dim') or 'level'}={lev})")
 
 
 def _noted(written: str, state: dict) -> str:
@@ -1442,9 +2136,11 @@ def _noted(written: str, state: dict) -> str:
     return written.rstrip("\n") + "\n" + "".join(said) if said else written
 
 
-def _rounds(cfg, messages, meta, post, record, shown=None) -> dict:
+def _rounds(cfg, messages, meta, post, record, shown=None, nudged=False) -> dict:
+    """The one-shot path, and the end of every other: a reply, checked, with
+    one retry. `nudged` is whether this model has been told to act already."""
     problem = ""
-    nudged = False
+    facts = _facts(meta, messages)
     attempt = 0
     while attempt < 2:
         attempt += 1
@@ -1465,9 +2161,22 @@ def _rounds(cfg, messages, meta, post, record, shown=None) -> dict:
             said = written.strip().lstrip("#! ").strip() or reply.strip()[:200]
             if not said:             # nothing at all: a fault, not an answer
                 raise ChatError("the model gave no answer", "server")
+            found = _unread(reply, facts, record)
+            if found and "unread" not in record:
+                record["unread"] = found            # told once, as for prose
+                attempt -= 1
+                messages += [{"role": "assistant", "content": reply},
+                             {"role": "user", "content": _NOT_READ.format(
+                                 numbers=", ".join(found), how="")}]
+                continue
+            if found:
+                raise ChatError("the model gave a number it did not read from the file, "
+                                "so its answer is not shown; ask for the value at a "
+                                "place, or for the largest or smallest in an area",
+                                "unread")
             raise ChatError(said, "said")
         try:
-            written, state = _script.read(written, meta, shown)
+            written, state = _script.read(_by_value(written, meta, shown), meta, shown)
             _fits(state, shown, meta)
         except _script.ScriptError as exc:
             problem = turn["refused"] = str(exc)
