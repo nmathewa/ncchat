@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 # checked by the viewer's _addons), not one exact release.
 [project]
 name = "ncchat"
-version = "0.11.0"
+version = "0.12.0"
 description = "The chat add-on for gmpas and ncvista: ask for a view in words, with API models"
 readme = "README.md"
 requires-python = ">=3.10"
