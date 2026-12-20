@@ -1189,6 +1189,7 @@ def _check_script(text, meta: dict, shown) -> str:
     try:
         written, state = _script.read(_by_value(written, meta, shown), meta, shown)
         _fits(state, shown, meta)
+        _unit_check(state, meta)
     except _script.ScriptError as exc:
         return f"refused: {exc}"
     return "accepted. It would set:\n" + _summary(state, meta)
@@ -1710,7 +1711,7 @@ def _ask(text: str, meta: dict, current: str = "", cfg: dict | None = None,
         f"The view now:\n{current.strip()}\n\nRequest: {text}"
     for named in (_named_places(text), _named_levels(text, meta),
                   _named_features(text, meta), _named_fields(text, meta),
-                  _named_view(text, meta)):
+                  _named_view(text, meta, _shown(current, meta), current)):
         if named:
             asked += "\n\n" + named
     messages = [{"role": "system", "content": system_prompt(meta)}]
@@ -1888,7 +1889,14 @@ _COLOUR_SAID = re.compile(
     r"(\d+(?:\.\d+)?)\s*(?:m|mm|k|m/s|°c|degc)(?![\w/]))", re.I)
 
 
-def _named_view(text: str, meta: dict) -> str:
+#: "the centre of the scene": the middle of the view on screen, not of the file.
+_CENTRE_SAID = re.compile(
+    r"\b(?:cent(?:re|er)|middle|mid-?point)\s+of\s+(?:the\s+|this\s+)?(?:scene|view|"
+    r"screen|map|plot|figure|picture|image|box|window|domain)\b|"
+    r"\b(?:scene|view|map|plot|screen|box)\s+cent(?:re|er)\b", re.I)
+
+
+def _named_view(text: str, meta: dict, shown=None, current: str = "") -> str:
     """Projections, coordinates, colour ranges and units said in words, as the
     lines that do them."""
     from ._host import places
@@ -1939,8 +1947,30 @@ def _named_view(text: str, meta: dict) -> str:
             lo, hi = hit[1] or hit[3], hit[2] or hit[4]
             lines.append(f'  "{hit[0]}" is the colour range: vmin = {lo} and vmax = {hi}')
     if re.search(r"\b(celsius|centigrade|degc|deg c)\b|°c\b|\bin c\b", low):
-        lines.append("  Celsius is the field minus 273.15, for a field in K: "
-                     "`var = <field> - 273.15`, and any range is then in °C")
+        fields = {v["name"]: v for v in meta.get("variables", [])}
+        named = [n for n in re.findall(r"[A-Za-z_]\w*", text) if n in fields] \
+            or ([shown] if shown in fields else list(fields))
+        kinds = {_temperature_kind(_units_of(fields[n])) for n in named} - {""}
+        if kinds == {"k"}:
+            lines.append("  Celsius is the field minus 273.15, for a field in K: "
+                         "`var = <field> - 273.15`, and any range is then in °C")
+        elif kinds == {"c"}:
+            lines.append("  The field is already in °C: use it as it is, subtract nothing")
+    if _CENTRE_SAID.search(text):
+        box = None
+        try:
+            box = _script.resolve(_script.parse(current), meta).get("region") \
+                if current.strip() else None
+        except _script.ScriptError:
+            pass
+        box = box if isinstance(box, (list, tuple)) and len(box) == 4 else meta.get("home")
+        if box and len(box) == 4:
+            w, e, so, no = (float(x) for x in box)
+            lon = (w + e) / 2            # a view never crosses the dateline
+            lines.append(f"  the centre of the view on screen is lon={lon:g}, lat="
+                         f"{(so + no) / 2:g}: for a point at the centre, write these "
+                         f"numbers, as in profile(<field>, lon={lon:g}, lat="
+                         f"{(so + no) / 2:g})")
     return ("Said in the request, as script:\n" + "\n".join(lines)) if lines else ""
 
 
@@ -1975,6 +2005,13 @@ def _named_features(text: str, meta: dict) -> str:
 _PRESSURE_SAID = re.compile(
     r"(?<![\w.])(\d{1,6}(?:\.\d+)?)\s*(hpa|mb|mbar|millibars?|hectopascals?|pa)?"
     r"(?![\w.]*\s*(?:h\b|hours?|hrs?|days?|steps?|utc|z\b|km|m\b|%|k\b|deg|°))", re.I)
+
+
+#: A level asked for as "the surface": the one nearest the ground, which on a
+#: pressure axis is its largest value, wherever the file lists it.
+_SURFACE_SAID = re.compile(
+    r"\b(?:surface|ground|bottom|lowest|first)[ -](?:level|layer)\b|"
+    r"\b(?:lowest|bottom)\s+(?:model\s+|pressure\s+)?(?:level|layer)\b", re.I)
 
 
 def _named_levels(text: str, meta: dict) -> str:
@@ -2015,6 +2052,15 @@ def _named_levels(text: str, meta: dict) -> str:
             else:
                 lines.append(f'  "{said}" is outside {dim}, which runs '
                              f"{max(axis_hpa):g} to {min(axis_hpa):g} hPa: say so")
+            break
+    if _SURFACE_SAID.search(text):
+        for (dim, units), v in owners.items():
+            values = v["level_values"]
+            i = max(range(len(values)), key=lambda k: values[k])
+            lines.append(f'  "surface level" is the level nearest the ground, the highest '
+                         f"pressure on {dim}: <field>.isel({dim}={i}) "
+                         f"({values[i]:g} {v.get('level_units')}); do not assume it "
+                         f"is 1000 hPa or the first listed")
             break
     lines = list(dict.fromkeys(lines))
     return ("Levels named in the request (pick them by these values, not by "
@@ -2128,6 +2174,40 @@ def _fits(state: dict, shown, meta: dict) -> None:
             f"{shown}.sel({fields[shown].get('dim') or 'level'}={lev})")
 
 
+def _units_of(field: dict) -> str:
+    """The units a field is in: its own `units`, else the [brackets] ending its label."""
+    units = field.get("units") or ""
+    if not units:
+        hit = re.search(r"\[([^\]]+)\]\s*$", field.get("label") or "")
+        units = hit[1] if hit else ""
+    return units.strip()
+
+
+def _temperature_kind(units: str) -> str:
+    """"k" for kelvin, "c" for degrees Celsius, "" for anything else."""
+    plain = re.sub(r"[\s_°]|degrees?", "", units.lower())
+    return "c" if plain in ("c", "celsius", "degc", "degreec") else \
+        "k" if plain in ("k", "kelvin") else ""
+
+
+_KELVIN_OFFSET = re.compile(r"(?<![\d.])273(?:\.15)?(?!\.?\d)")
+
+
+def _unit_check(state: dict, meta: dict) -> None:
+    """A model's script that subtracts 273.15 from a field already in degrees
+    Celsius is refused: the reader accepts it, and it draws a map of nonsense.
+    Only what a model wrote is checked; a script the user typed is applied."""
+    expr = state.get("var") or ""
+    if not _KELVIN_OFFSET.search(expr):
+        return
+    fields = {v["name"]: v for v in meta.get("variables", [])}
+    for name in re.findall(r"[A-Za-z_]\w*", expr):
+        if name in fields and _temperature_kind(_units_of(fields[name])) == "c":
+            raise _script.ScriptError(
+                f"{name} is already in {_units_of(fields[name])}: use it as it is, "
+                f"without 273.15")
+
+
 def _noted(written: str, state: dict) -> str:
     """The script with what was taken in place of what was asked -- a nearest
     level -- said in `# ` lines, so the user reads it beside the script."""
@@ -2178,6 +2258,7 @@ def _rounds(cfg, messages, meta, post, record, shown=None, nudged=False) -> dict
         try:
             written, state = _script.read(_by_value(written, meta, shown), meta, shown)
             _fits(state, shown, meta)
+            _unit_check(state, meta)
         except _script.ScriptError as exc:
             problem = turn["refused"] = str(exc)
             messages += [{"role": "assistant", "content": reply},

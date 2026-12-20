@@ -282,3 +282,44 @@ def test_the_toggle_keeps_local_requests_on_this_machine():
     assert ncchat._in_mode(cfg, "auto") is cfg
     with pytest.raises(ncchat.ChatError):
         ncchat._in_mode(dict(cfg, url="https://example.com", advisor=""), "local")
+
+
+IN_CELSIUS = copy.deepcopy(ERA5)
+IN_CELSIUS["variables"][0] |= {"units": "degC", "label": "Temperature [degC]"}
+
+
+def test_a_model_is_not_let_to_subtract_273_from_a_field_in_celsius():
+    said = ncchat._named_view("sst in celsius", IN_CELSIUS, "t")
+    assert "already in °C" in said and "273.15" not in said
+    assert "273.15" in ncchat._named_view("temperature in celsius", ERA5, "t")
+    assert not ncchat._named_view("temperature in celsius", {"variables": [{"name": "t"}]})
+    # a model's script that does it is refused, and written again; a typed one is applied
+    sent = []
+
+    def model(cfg, messages):
+        sent.append(messages[-1]["content"])
+        return "shade(t.sel(pressure_level=925) - 273.15)" if len(sent) == 1 else \
+            "shade(t.sel(pressure_level=925))"
+    got = ncchat.ask(REQUEST, IN_CELSIUS, VIEW, cfg=dict(CFG, agent=False), post=model)
+    assert got["script"].strip() == "shade(t.sel(pressure_level=925))"
+    assert "already in degC" in sent[1]
+    typed = ncchat.ask("shade(t.sel(pressure_level=925) - 273.15)", IN_CELSIUS, VIEW)
+    assert "273.15" in typed["script"]
+
+
+def test_the_surface_level_is_found_from_the_files_own_levels():
+    said = ncchat._named_levels("mean temperature at the surface level", ERA5)
+    assert "isel(pressure_level=0)" in said and "1000 hPa" in said
+    upside = copy.deepcopy(ERA5)
+    for field in upside["variables"]:
+        field["level_values"] = field["level_values"][::-1]
+    assert "isel(pressure_level=14)" in ncchat._named_levels("the lowest level", upside)
+    assert not ncchat._named_levels("surface temperature", ERA5)
+
+
+def test_the_centre_of_the_scene_is_the_centre_of_the_view_not_of_the_file():
+    asked = "temperature sounding at the centre of the scene"
+    zoomed = VIEW + "region = 125, 145, -5, 15\n"
+    assert "lon=135, lat=5" in ncchat._named_view(asked, ERA5, "t", zoomed)
+    assert "lon=147.5, lat=-2.5" in ncchat._named_view(asked, ERA5, "t", VIEW)
+    assert "centre of the view" not in ncchat._named_view("centred on 150E, robinson", ERA5)
