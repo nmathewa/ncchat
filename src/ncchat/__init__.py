@@ -100,7 +100,37 @@ import re
 import time
 from pathlib import Path
 
+from . import client, hooks
 from ._host import script as _script
+from .client import (
+    ANTHROPIC_REPLY_TOKENS as ANTHROPIC_REPLY_TOKENS,   # kept: public names this
+    CONTEXT_WARN as CONTEXT_WARN,                       # package has always had
+    LONG_THINKING_TOKENS as LONG_THINKING_TOKENS,
+    MAX_CONTEXT,
+    MAX_REPLY_TOKENS as MAX_REPLY_TOKENS,
+    MIN_CONTEXT as MIN_CONTEXT,
+    PROVIDERS,
+    THINK_LIMIT as THINK_LIMIT,
+    THINKING_TOKENS as THINKING_TOKENS,
+    ChatError,
+)
+from .client import ANTHROPIC_URL as _ANTHROPIC_URL
+from .client import OFF as _OFF
+from .client import ON as _ON
+
+_key = client.api_key
+_post = client.post
+_talk = client.talk
+_send = client.send
+_think_limit = client.think_limit
+_context_for = client.context_for
+_check_context = client.check_context
+_request = client.request
+_answer = client.answer
+_post_json = client.post_json
+_shown_url = client.shown_url
+_tool_list = client.tool_list
+_as_wire = client.as_wire
 
 #: the add-on API this package was built for (`_addons.API` in either viewer)
 CORE_API = 1
@@ -112,58 +142,12 @@ _KEYS = ("provider", "url", "model", "key", "timeout", "log", "think", "agent", 
          "think_limit",
          "context", "advisor", "advisor_provider", "advisor_url", "advisor_key",
          "examples", "mistakes")
-PROVIDERS = ("ollama", "openai", "anthropic")
-_ANTHROPIC_URL = "https://api.anthropic.com"
-_ANTHROPIC_VERSION = "2023-06-01"
-#: The longest reply asked of an Ollama model that does not think first, and the
-#: room kept for one.
-MAX_REPLY_TOKENS = 2048
-#: The room kept for a model that may think first. Thinking fills the same
-#: context, and a model that runs out of it answers with nothing at all:
-#: gemma4:26b thought for 4,600 tokens over a two-line script.
-THINKING_TOKENS = 8192
-#: the same where chat.conf turns thinking on: a small model thinks longer
-LONG_THINKING_TOKENS = 16384
-#: The same for Anthropic's models, whose thinking counts toward it.
-ANTHROPIC_REPLY_TOKENS = 16000
-#: The context an Ollama model is given, in tokens, unless chat.conf says
-#: `context = N`: at least this, more when a request needs it. Ollama's own
-#: default is 4,096 in recent releases, and a prompt longer than the context
-#: is cut without an error -- the MPAS demo's field list alone is ~4,700.
-MIN_CONTEXT = 8192
-MAX_CONTEXT = 131072
-#: A prompt this full of its context is said on the terminal: it may be cut.
-CONTEXT_WARN = 0.9
 #: How many rounds of tool calls an agent run may take.
-#: seconds a local model may think before it is asked again without thinking;
-#: chat.conf's `think_limit`, where 0 means no limit
-THINK_LIMIT = 30.0
 DEFAULT_STEPS = 6
 MAX_STEPS = 20
 #: How many questions one run may put to the advisor.
 MAX_ADVICE = 2
-_ON = ("on", "yes", "true", "1")
-_OFF = ("off", "no", "false", "0")
-
-
 _CALLS = re.compile(r"[A-Za-z_(][\w.() +*/-]*\(")
-
-
-class ChatError(ValueError):
-    """A request that could not be turned into a script; the message says why.
-
-    `kind` says which way it failed: "said" when the model answered in words
-    that it cannot, "refused" when its script was refused twice, "unread" when
-    it kept to a number that was not read from the file, "server"
-    when the model could not be reached, "no_tools" when the server refused
-    the tools offered, and "request" for the rest. `status` is the server's
-    HTTP status, when it answered with one.
-    """
-
-    def __init__(self, message: str, kind: str = "request", status: int | None = None):
-        super().__init__(message)
-        self.kind = kind
-        self.status = status
 
 
 def log_path(cfg: dict | None = None) -> Path | None:
@@ -776,218 +760,6 @@ def system_prompt(meta: dict) -> str:
         f"Palettes: {', '.join(meta.get('cmaps') or [])}.\n")
 
 
-def _key(cfg: dict) -> str:
-    if cfg.get("only_key"):        # the advisor's: $GMPAS_CHAT_KEY is the first model's
-        return cfg.get("key") or ""
-    return cfg.get("key") or os.environ.get("GMPAS_CHAT_KEY") or ""
-
-
-def _post(cfg: dict, messages: list[dict]) -> str:
-    """One round with the model, no tools: the reply's text."""
-    return _send(cfg, messages)["text"]
-
-
-def _talk(cfg: dict, messages: list[dict], tools: list[dict]) -> dict:
-    """One round with the model, `tools` on offer: {"text": ..., "calls":
-    [{"id", "name", "args"}]}. Arguments that were not JSON come back as the
-    text, for `_run_tool` to refuse."""
-    return _send(cfg, messages, tools)
-
-
-def _send(cfg: dict, messages: list[dict], tools: list[dict] | None = None) -> dict:
-    """One round with the model over plain HTTP, whichever provider the
-    configuration names: {"text", "calls"}. Every provider is a request built
-    by `_request` and an answer read by `_answer`; nothing else differs.
-
-    A server that refuses the tools themselves -- a model without tool use --
-    is a ChatError of kind "no_tools", so the caller can ask again without."""
-    provider = cfg.get("provider", "ollama")
-    url, headers, body = _request(cfg, provider, messages, tools)
-    limit = _think_limit(cfg, provider)
-    try:
-        got = _post_json({**cfg, "timeout": limit} if limit else cfg, url, headers, body)
-    except ChatError as exc:
-        if limit and getattr(exc, "timed_out", False):
-            # too long at it: the same again without thinking, and no more
-            # thinking for the rest of this request
-            cfg["think"], cfg["think_cut"] = "off", True
-            return _send(cfg, messages, tools)
-        if tools and exc.status == 400 and "tool" in str(exc).lower():
-            raise ChatError(str(exc), "no_tools") from None
-        raise
-    _check_context(got, body)
-    try:
-        return _answer(provider, got)
-    except (KeyError, IndexError, TypeError, AttributeError):
-        raise ChatError("the model server's answer had no message in it",
-                        "server") from None
-
-
-def _think_limit(cfg: dict, provider: str) -> float | None:
-    """How long this round may think before it is asked again without, or None
-    where it is not thinking, or the whole timeout is no longer than that."""
-    think = cfg.get("think", "").lower()
-    if provider != "ollama" or not think or think in _OFF:
-        return None
-    limit = float(cfg.get("think_limit", THINK_LIMIT))
-    return limit if 0 < limit < cfg["timeout"] else None
-
-
-def _context_for(cfg: dict, messages: list[dict], tools: list[dict] | None) -> int:
-    """The context to ask Ollama for: chat.conf's `context`, or enough for
-    this request -- its characters over three, a rough count of tokens that
-    errs high, plus room for the reply -- rounded up to a power of two."""
-    if cfg.get("context"):
-        return int(cfg["context"])
-    chars = sum(len(str(m.get("content") or "")) for m in messages)
-    if tools:
-        chars += len(json.dumps(tools))
-    think = cfg.get("think", "").lower()
-    need = chars // 3 + (MAX_REPLY_TOKENS if think in _OFF else
-                         LONG_THINKING_TOKENS if think else THINKING_TOKENS)
-    size = MIN_CONTEXT
-    while size < need and size < MAX_CONTEXT:
-        size *= 2
-    return size
-
-
-def _check_context(got: dict, body: dict) -> None:
-    """Say on the terminal when Ollama's prompt filled nearly all of the
-    context it was given: what did not fit was dropped, without an error. So
-    is an answer that ran out of it, which comes back cut short or empty."""
-    import sys
-
-    if isinstance(got, dict) and got.get("done_reason") == "length":
-        print(f"ncchat: {body.get('model')} ran out of room before it finished its "
-              f"answer; set a larger `context = ` in {config_path()}", file=sys.stderr)
-
-    used = got.get("prompt_eval_count") if isinstance(got, dict) else None
-    size = ((body.get("options") or {}).get("num_ctx")) if isinstance(body, dict) else None
-    if isinstance(used, int) and size and used >= CONTEXT_WARN * size:
-        print(f"ncchat: the chat prompt used {used:,} of the model's {size:,}-token "
-              f"context, so part of it may have been cut; set a larger "
-              f"`context = ` in {config_path()}", file=sys.stderr)
-
-
-def _request(cfg: dict, provider: str, messages: list[dict],
-             tools: list[dict] | None) -> tuple[str, dict, dict]:
-    """The address, headers and body of one round, in `provider`'s shape."""
-    key = _key(cfg)
-    wire = _as_wire(provider, messages)
-    if provider == "anthropic":
-        body = {"model": cfg["model"],
-                "system": "\n\n".join(m["content"] for m in messages
-                                       if m["role"] == "system"),
-                "messages": [m for m in wire if m["role"] != "system"],
-                # no temperature: current Claude models refuse a request with one
-                "max_tokens": ANTHROPIC_REPLY_TOKENS}
-        headers = {"x-api-key": key, "anthropic-version": _ANTHROPIC_VERSION}
-        url = cfg["url"] + "/v1/messages"
-    elif provider == "openai":
-        body = {"model": cfg["model"], "messages": wire, "temperature": 0,
-                "stream": False}
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
-        url = cfg["url"] + "/chat/completions"
-    else:
-        options = {"temperature": 0, "num_ctx": _context_for(cfg, messages, tools)}
-        extra = {}
-        think = cfg.get("think", "").lower()
-        if think in _OFF:
-            extra["think"] = False
-            options["num_predict"] = MAX_REPLY_TOKENS
-        elif think:
-            extra["think"] = True if think in _ON else think
-        body = {"model": cfg["model"], "messages": wire, "stream": False,
-                "options": options, **extra}
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
-        url = cfg["url"] + "/api/chat"
-    if tools:
-        body["tools"] = _tool_list(provider, tools)
-    return url, headers, body
-
-
-def _answer(provider: str, got: dict) -> dict:
-    """{"text", "calls"} from one provider's answer. A missing part raises
-    KeyError, IndexError or TypeError, which `_send` reports. A tool's name is
-    text whatever was sent, for `_run_tool` to refuse."""
-    if provider == "anthropic":
-        blocks = got["content"]
-        return {"text": "".join(b.get("text", "") for b in blocks
-                                if b.get("type") == "text"),
-                "calls": [{"id": b["id"], "name": str(b["name"]),
-                           "args": b.get("input", {})}
-                          for b in blocks if b.get("type") == "tool_use"]}
-    message = got["choices"][0]["message"] if provider == "openai" else got["message"]
-    calls = [{"id": c.get("id") or f"call_{i}", "name": str(c["function"]["name"]),
-              "args": c["function"].get("arguments") or {}}
-             for i, c in enumerate(message.get("tool_calls") or [])]
-    text = message.get("content") or ""
-    if not isinstance(text, str):
-        raise TypeError("the reply is not text")
-    return {"text": text, "calls": calls}
-
-
-#: Answers worth asking again, after a pause: busy, or failing for a moment.
-_AGAIN = (429, 500, 502, 503, 504, 529)
-#: How many times, and the pauses between, in seconds.
-_PAUSES = (1.0, 3.0)
-
-
-def _post_json(cfg: dict, url: str, headers: dict, body: dict) -> dict:
-    """POST `body` as JSON and read the JSON answer; any failure is a ChatError.
-    A busy or briefly failing server is asked again, twice at most. The key
-    goes to `url` alone: not on to where a redirect points, nor into a message."""
-    import urllib.error
-    import urllib.request
-
-    key = _key(cfg)
-
-    def shown(said: str) -> str:
-        return _shown_url(said.replace(key, "<key>") if key else said)
-
-    data = json.dumps(body).encode()
-    for pause in (*_PAUSES, None):
-        req = urllib.request.Request(url, data=data, method="POST",
-                                     headers={"Content-Type": "application/json"})
-        for name, value in headers.items():
-            req.add_unredirected_header(name, value)
-        try:
-            with urllib.request.urlopen(req, timeout=cfg["timeout"]) as got:
-                if got.geturl() != url:
-                    raise ChatError(f"the model server sends requests on to "
-                                    f"{shown(got.geturl())}; if that is right, give "
-                                    f"that server's address as url", "server")
-                return json.loads(got.read())
-        except ChatError:
-            raise
-        except urllib.error.HTTPError as exc:
-            if exc.code in _AGAIN and pause is not None:
-                wait = exc.headers.get("Retry-After", "") if exc.headers else ""
-                time.sleep(min(float(wait), 10.0) if wait.isdigit() else pause)
-                continue
-            said = exc.read().decode("utf-8", "replace")
-            try:
-                err = json.loads(said).get("error", said)
-                said = err.get("message", said) if isinstance(err, dict) else str(err)
-            except (ValueError, AttributeError):
-                pass
-            raise ChatError(f"the model server answered {exc.code}: {shown(said)[:300]}",
-                            "server", status=exc.code) from None
-        except ValueError:
-            raise ChatError("the model server's answer was not JSON", "server") from None
-        except Exception as exc:                 # no route, refused, timed out
-            failed = ChatError(f"no answer from the model server at "
-                               f"{shown(cfg['url'])}: {shown(str(exc))}", "server")
-            failed.timed_out = isinstance(getattr(exc, "reason", exc), TimeoutError)
-            raise failed from None
-    raise AssertionError("unreachable")
-
-
-def _shown_url(text: str) -> str:
-    """`text` with any user:password@ taken out of the addresses in it."""
-    return re.sub(r"(\w+://)[^/@\s]*@", r"\1", text)
-
-
 # ------------------------------------------------------------------- agent
 
 #: What the model may call, in JSON Schema; every provider is given the same.
@@ -1189,7 +961,7 @@ def _check_script(text, meta: dict, shown) -> str:
     try:
         written, state = _script.read(_by_value(written, meta, shown), meta, shown)
         _fits(state, shown, meta)
-        _unit_check(state, meta)
+        hooks.check(state, meta)
     except _script.ScriptError as exc:
         return f"refused: {exc}"
     return "accepted. It would set:\n" + _summary(state, meta)
@@ -1381,57 +1153,6 @@ def _advice(cfg: dict, args, messages: list[dict], log: list[dict]) -> str:
     except ChatError as exc:
         return f"error: no advice: {exc}"
     return f"The advisor says:\n{said}" if said else "error: the advisor said nothing"
-
-
-def _tool_list(provider: str, tools: list[dict]) -> list[dict]:
-    if provider == "anthropic":
-        return [{"name": t["name"], "description": t["description"],
-                 "input_schema": t["parameters"]} for t in tools]
-    return [{"type": "function", "function": t} for t in tools]
-
-
-def _as_wire(provider: str, messages: list[dict]) -> list[dict]:
-    """The turns so far -- {"role", "content"}, an assistant's "calls" and a
-    tool's "id" and "name" -- in the shape one provider's API takes."""
-    out: list[dict] = []
-    for m in messages:
-        if m["role"] == "assistant" and m.get("calls"):
-            calls = m["calls"]
-            if provider == "anthropic":
-                blocks = [{"type": "text", "text": m["content"]}] if m["content"] else []
-                blocks += [{"type": "tool_use", "id": c["id"], "name": c["name"],
-                            "input": c["args"]} for c in calls]
-                out.append({"role": "assistant", "content": blocks})
-            elif provider == "openai":
-                out.append({"role": "assistant", "content": m["content"] or None,
-                            "tool_calls": [
-                                {"id": c["id"], "type": "function",
-                                 "function": {"name": c["name"],
-                                              "arguments": json.dumps(c["args"])}}
-                                for c in calls]})
-            else:
-                out.append({"role": "assistant", "content": m["content"],
-                            "tool_calls": [{"function": {"name": c["name"],
-                                                         "arguments": c["args"]}}
-                                           for c in calls]})
-        elif m["role"] == "tool":
-            if provider == "anthropic":
-                block = {"type": "tool_result", "tool_use_id": m["id"],
-                         "content": m["content"]}
-                last = out[-1]["content"] if out and out[-1]["role"] == "user" else None
-                if isinstance(last, list):
-                    last.append(block)                   # results go in one turn
-                else:
-                    out.append({"role": "user", "content": [block]})
-            elif provider == "openai":
-                out.append({"role": "tool", "tool_call_id": m["id"],
-                            "content": m["content"]})
-            else:
-                out.append({"role": "tool", "tool_name": m["name"],
-                            "content": m["content"]})
-        else:
-            out.append({"role": m["role"], "content": m["content"]})
-    return out
 
 
 def _given(args) -> str:
@@ -1889,13 +1610,6 @@ _COLOUR_SAID = re.compile(
     r"(\d+(?:\.\d+)?)\s*(?:m|mm|k|m/s|°c|degc)(?![\w/]))", re.I)
 
 
-#: "the centre of the scene": the middle of the view on screen, not of the file.
-_CENTRE_SAID = re.compile(
-    r"\b(?:cent(?:re|er)|middle|mid-?point)\s+of\s+(?:the\s+|this\s+)?(?:scene|view|"
-    r"screen|map|plot|figure|picture|image|box|window|domain)\b|"
-    r"\b(?:scene|view|map|plot|screen|box)\s+cent(?:re|er)\b", re.I)
-
-
 def _named_view(text: str, meta: dict, shown=None, current: str = "") -> str:
     """Projections, coordinates, colour ranges and units said in words, as the
     lines that do them."""
@@ -1946,31 +1660,7 @@ def _named_view(text: str, meta: dict, shown=None, current: str = "") -> str:
         if hit:
             lo, hi = hit[1] or hit[3], hit[2] or hit[4]
             lines.append(f'  "{hit[0]}" is the colour range: vmin = {lo} and vmax = {hi}')
-    if re.search(r"\b(celsius|centigrade|degc|deg c)\b|°c\b|\bin c\b", low):
-        fields = {v["name"]: v for v in meta.get("variables", [])}
-        named = [n for n in re.findall(r"[A-Za-z_]\w*", text) if n in fields] \
-            or ([shown] if shown in fields else list(fields))
-        kinds = {_temperature_kind(_units_of(fields[n])) for n in named} - {""}
-        if kinds == {"k"}:
-            lines.append("  Celsius is the field minus 273.15, for a field in K: "
-                         "`var = <field> - 273.15`, and any range is then in °C")
-        elif kinds == {"c"}:
-            lines.append("  The field is already in °C: use it as it is, subtract nothing")
-    if _CENTRE_SAID.search(text):
-        box = None
-        try:
-            box = _script.resolve(_script.parse(current), meta).get("region") \
-                if current.strip() else None
-        except _script.ScriptError:
-            pass
-        box = box if isinstance(box, (list, tuple)) and len(box) == 4 else meta.get("home")
-        if box and len(box) == 4:
-            w, e, so, no = (float(x) for x in box)
-            lon = (w + e) / 2            # a view never crosses the dateline
-            lines.append(f"  the centre of the view on screen is lon={lon:g}, lat="
-                         f"{(so + no) / 2:g}: for a point at the centre, write these "
-                         f"numbers, as in profile(<field>, lon={lon:g}, lat="
-                         f"{(so + no) / 2:g})")
+    lines += hooks.facts("view", text=text, meta=meta, shown=shown, current=current)
     return ("Said in the request, as script:\n" + "\n".join(lines)) if lines else ""
 
 
@@ -2005,13 +1695,6 @@ def _named_features(text: str, meta: dict) -> str:
 _PRESSURE_SAID = re.compile(
     r"(?<![\w.])(\d{1,6}(?:\.\d+)?)\s*(hpa|mb|mbar|millibars?|hectopascals?|pa)?"
     r"(?![\w.]*\s*(?:h\b|hours?|hrs?|days?|steps?|utc|z\b|km|m\b|%|k\b|deg|°))", re.I)
-
-
-#: A level asked for as "the surface": the one nearest the ground, which on a
-#: pressure axis is its largest value, wherever the file lists it.
-_SURFACE_SAID = re.compile(
-    r"\b(?:surface|ground|bottom|lowest|first)[ -](?:level|layer)\b|"
-    r"\b(?:lowest|bottom)\s+(?:model\s+|pressure\s+)?(?:level|layer)\b", re.I)
 
 
 def _named_levels(text: str, meta: dict) -> str:
@@ -2053,15 +1736,7 @@ def _named_levels(text: str, meta: dict) -> str:
                 lines.append(f'  "{said}" is outside {dim}, which runs '
                              f"{max(axis_hpa):g} to {min(axis_hpa):g} hPa: say so")
             break
-    if _SURFACE_SAID.search(text):
-        for (dim, units), v in owners.items():
-            values = v["level_values"]
-            i = max(range(len(values)), key=lambda k: values[k])
-            lines.append(f'  "surface level" is the level nearest the ground, the highest '
-                         f"pressure on {dim}: <field>.isel({dim}={i}) "
-                         f"({values[i]:g} {v.get('level_units')}); do not assume it "
-                         f"is 1000 hPa or the first listed")
-            break
+    lines += hooks.facts("levels", text=text, meta=meta, owners=owners)
     lines = list(dict.fromkeys(lines))
     return ("Levels named in the request (pick them by these values, not by "
             "counting):\n" + "\n".join(lines)) if lines else ""
@@ -2174,40 +1849,6 @@ def _fits(state: dict, shown, meta: dict) -> None:
             f"{shown}.sel({fields[shown].get('dim') or 'level'}={lev})")
 
 
-def _units_of(field: dict) -> str:
-    """The units a field is in: its own `units`, else the [brackets] ending its label."""
-    units = field.get("units") or ""
-    if not units:
-        hit = re.search(r"\[([^\]]+)\]\s*$", field.get("label") or "")
-        units = hit[1] if hit else ""
-    return units.strip()
-
-
-def _temperature_kind(units: str) -> str:
-    """"k" for kelvin, "c" for degrees Celsius, "" for anything else."""
-    plain = re.sub(r"[\s_°]|degrees?", "", units.lower())
-    return "c" if plain in ("c", "celsius", "degc", "degreec") else \
-        "k" if plain in ("k", "kelvin") else ""
-
-
-_KELVIN_OFFSET = re.compile(r"(?<![\d.])273(?:\.15)?(?!\.?\d)")
-
-
-def _unit_check(state: dict, meta: dict) -> None:
-    """A model's script that subtracts 273.15 from a field already in degrees
-    Celsius is refused: the reader accepts it, and it draws a map of nonsense.
-    Only what a model wrote is checked; a script the user typed is applied."""
-    expr = state.get("var") or ""
-    if not _KELVIN_OFFSET.search(expr):
-        return
-    fields = {v["name"]: v for v in meta.get("variables", [])}
-    for name in re.findall(r"[A-Za-z_]\w*", expr):
-        if name in fields and _temperature_kind(_units_of(fields[name])) == "c":
-            raise _script.ScriptError(
-                f"{name} is already in {_units_of(fields[name])}: use it as it is, "
-                f"without 273.15")
-
-
 def _noted(written: str, state: dict) -> str:
     """The script with what was taken in place of what was asked -- a nearest
     level -- said in `# ` lines, so the user reads it beside the script."""
@@ -2258,7 +1899,7 @@ def _rounds(cfg, messages, meta, post, record, shown=None, nudged=False) -> dict
         try:
             written, state = _script.read(_by_value(written, meta, shown), meta, shown)
             _fits(state, shown, meta)
-            _unit_check(state, meta)
+            hooks.check(state, meta)
         except _script.ScriptError as exc:
             problem = turn["refused"] = str(exc)
             messages += [{"role": "assistant", "content": reply},
