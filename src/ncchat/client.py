@@ -10,6 +10,16 @@ asking again for a server that is busy and reporting every failure as a
 The settings are a dict: `provider`, `url`, `model`, `key`, `timeout`, and for
 Ollama `think` and `context`. What the model may do with the answer is up to the
 caller; this module never runs it.
+
+The file stands alone, so another project can keep an unmodified copy (note the
+ncchat commit it came from): it imports nothing of ncchat or a viewer. A user
+of it sets `KEY_ENV` and `SETTINGS_FILE`. `tests/test_client.py` is its
+conformance test and can be copied with it.
+
+Beyond the three fields above: a user message may carry `images`, a list of
+base64 PNGs already sized by the caller; `retry_timeout` in the settings tries a
+request that timed out once more; and every answer has `usage`, the tokens in
+and out, with Ollama's load, prompt and generation seconds where it gives them.
 """
 
 from __future__ import annotations
@@ -41,12 +51,15 @@ MIN_CONTEXT = 8192
 MAX_CONTEXT = 131072
 #: A prompt this full of its context is said on the terminal: it may be cut.
 CONTEXT_WARN = 0.9
-#: How many rounds of tool calls an agent run may take.
 #: seconds a local model may think before it is asked again without thinking;
 #: chat.conf's `think_limit`, where 0 means no limit
 THINK_LIMIT = 30.0
 ON = ("on", "yes", "true", "1")
 OFF = ("off", "no", "false", "0")
+#: the environment variable holding the key when the settings give none
+KEY_ENV = ""
+#: returns the settings file's name, for the messages that say what to set
+SETTINGS_FILE = lambda: "the settings file"                              # noqa: E731
 
 
 
@@ -69,9 +82,10 @@ class ChatError(ValueError):
 
 
 def api_key(cfg: dict) -> str:
-    if cfg.get("only_key"):        # the advisor's: $GMPAS_CHAT_KEY is the first model's
+    if cfg.get("only_key"):        # the advisor's: $KEY_ENV is the first model's
         return cfg.get("key") or ""
-    return cfg.get("key") or os.environ.get("GMPAS_CHAT_KEY") or ""
+    env = cfg.get("key_env", KEY_ENV)
+    return cfg.get("key") or (os.environ.get(env) if env else "") or ""
 
 
 def post(cfg: dict, messages: list[dict]) -> str:
@@ -88,7 +102,8 @@ def talk(cfg: dict, messages: list[dict], tools: list[dict]) -> dict:
 
 def send(cfg: dict, messages: list[dict], tools: list[dict] | None = None) -> dict:
     """One round with the model over plain HTTP, whichever provider the
-    configuration names: {"text", "calls"}. Every provider is a request built
+    configuration names: {"text", "calls", "usage"}.
+    Every provider is a request built
     by `request` and an answer read by `answer`; nothing else differs.
 
     A server that refuses the tools themselves -- a model without tool use --
@@ -97,7 +112,9 @@ def send(cfg: dict, messages: list[dict], tools: list[dict] | None = None) -> di
     url, headers, body = request(cfg, provider, messages, tools)
     limit = think_limit(cfg, provider)
     try:
-        got = post_json({**cfg, "timeout": limit} if limit else cfg, url, headers, body)
+        # a thinking limit is not a stuck server: do not try the same thing twice
+        got = post_json({**cfg, "timeout": limit, "retry_timeout": False} if limit
+                        else cfg, url, headers, body)
     except ChatError as exc:
         if limit and getattr(exc, "timed_out", False):
             # too long at it: the same again without thinking, and no more
@@ -149,18 +166,16 @@ def check_context(got: dict, body: dict) -> None:
     is an answer that ran out of it, which comes back cut short or empty."""
     import sys
 
-    from . import config_path
-
     if isinstance(got, dict) and got.get("done_reason") == "length":
         print(f"ncchat: {body.get('model')} ran out of room before it finished its "
-              f"answer; set a larger `context = ` in {config_path()}", file=sys.stderr)
+              f"answer; set a larger `context = ` in {SETTINGS_FILE()}", file=sys.stderr)
 
     used = got.get("prompt_eval_count") if isinstance(got, dict) else None
     size = ((body.get("options") or {}).get("num_ctx")) if isinstance(body, dict) else None
     if isinstance(used, int) and size and used >= CONTEXT_WARN * size:
         print(f"ncchat: the chat prompt used {used:,} of the model's {size:,}-token "
               f"context, so part of it may have been cut; set a larger "
-              f"`context = ` in {config_path()}", file=sys.stderr)
+              f"`context = ` in {SETTINGS_FILE()}", file=sys.stderr)
 
 
 def request(cfg: dict, provider: str, messages: list[dict],
@@ -201,24 +216,40 @@ def request(cfg: dict, provider: str, messages: list[dict],
 
 
 def answer(provider: str, got: dict) -> dict:
-    """{"text", "calls"} from one provider's answer. A missing part raises
-    KeyError, IndexError or TypeError, which `send` reports. A tool's name is
-    text whatever was sent, for `_run_tool` to refuse."""
+    """{"text", "calls", "usage"} from one provider's answer. A missing part
+    raises KeyError, IndexError or TypeError, which `send` reports. A tool's name
+    is text whatever was sent, for the caller to refuse."""
     if provider == "anthropic":
         blocks = got["content"]
         return {"text": "".join(b.get("text", "") for b in blocks
                                 if b.get("type") == "text"),
                 "calls": [{"id": b["id"], "name": str(b["name"]),
                            "args": b.get("input", {})}
-                          for b in blocks if b.get("type") == "tool_use"]}
-    message = got["choices"][0]["message"] if provider == "openai" else got["message"]
+                          for b in blocks if b.get("type") == "tool_use"],
+                "usage": _usage(got.get("usage"), "input_tokens", "output_tokens")}
+    if provider == "openai":
+        message = got["choices"][0]["message"]
+        usage = _usage(got.get("usage"), "prompt_tokens", "completion_tokens")
+    else:
+        message = got["message"]
+        usage = _usage(got, "prompt_eval_count", "eval_count")
+        for name, key in (("load_s", "load_duration"), ("prompt_s", "prompt_eval_duration"),
+                          ("eval_s", "eval_duration")):
+            if isinstance(got.get(key), (int, float)):
+                usage[name] = got[key] / 1e9
     calls = [{"id": c.get("id") or f"call_{i}", "name": str(c["function"]["name"]),
               "args": c["function"].get("arguments") or {}}
              for i, c in enumerate(message.get("tool_calls") or [])]
     text = message.get("content") or ""
     if not isinstance(text, str):
         raise TypeError("the reply is not text")
-    return {"text": text, "calls": calls}
+    return {"text": text, "calls": calls, "usage": usage}
+
+
+def _usage(given, asked: str, replied: str) -> dict:
+    """Tokens in and out, 0 where the server does not say."""
+    given = given if isinstance(given, dict) else {}
+    return {"in": given.get(asked) or 0, "out": given.get(replied) or 0}
 
 
 #: Answers worth asking again, after a pause: busy, or failing for a moment.
@@ -240,6 +271,7 @@ def post_json(cfg: dict, url: str, headers: dict, body: dict) -> dict:
         return shown_url(said.replace(key, "<key>") if key else said)
 
     data = json.dumps(body).encode()
+    retried = False
     for pause in (*PAUSES, None):
         req = urllib.request.Request(url, data=data, method="POST",
                                      headers={"Content-Type": "application/json"})
@@ -270,9 +302,13 @@ def post_json(cfg: dict, url: str, headers: dict, body: dict) -> dict:
         except ValueError:
             raise ChatError("the model server's answer was not JSON", "server") from None
         except Exception as exc:                 # no route, refused, timed out
+            late = isinstance(getattr(exc, "reason", exc), TimeoutError)
+            if late and cfg.get("retry_timeout") and not retried and pause is not None:
+                retried = True              # once: a stuck reply, not a dead server
+                continue
             failed = ChatError(f"no answer from the model server at "
                                f"{shown(cfg['url'])}: {shown(str(exc))}", "server")
-            failed.timed_out = isinstance(getattr(exc, "reason", exc), TimeoutError)
+            failed.timed_out = late
             raise failed from None
     raise AssertionError("unreachable")
 
@@ -330,6 +366,24 @@ def as_wire(provider: str, messages: list[dict]) -> list[dict]:
             else:
                 out.append({"role": "tool", "tool_name": m["name"],
                             "content": m["content"]})
+        elif m.get("images"):
+            out.append(_with_images(provider, m))
         else:
             out.append({"role": m["role"], "content": m["content"]})
     return out
+
+
+def _with_images(provider: str, m: dict) -> dict:
+    """A message with `images`, base64 PNGs, in the shape one provider takes."""
+    pics = m["images"]
+    if provider == "anthropic":
+        return {"role": m["role"], "content": [
+            *({"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                           "data": b}} for b in pics),
+            {"type": "text", "text": m["content"]}]}
+    if provider == "openai":
+        return {"role": m["role"], "content": [
+            {"type": "text", "text": m["content"]},
+            *({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b}"}}
+              for b in pics)]}
+    return {"role": m["role"], "content": m["content"], "images": pics}

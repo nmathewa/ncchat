@@ -16,18 +16,9 @@ viewer's own reader already made of the script.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
-from dataclasses import dataclass
 
 from ._host import script as _script
-
-
-@dataclass(frozen=True)
-class Hook:
-    name: str
-    section: str = ""
-    facts: Callable[[dict], list[str]] | None = None
-    check: Callable[[dict, dict], None] | None = None
+from .checks import Hook, Note
 
 
 # ---------------------------------------------------------------- units
@@ -69,18 +60,17 @@ def _celsius_facts(ctx: dict) -> list[str]:
     return []
 
 
-def _celsius_check(state: dict, meta: dict) -> None:
+def _celsius_check(state: dict, meta: dict) -> list[Note]:
     """A model's script that subtracts 273.15 from a field already in degrees
     Celsius draws a map of nonsense, and the reader accepts it."""
     expr = state.get("var") or ""
     if not _KELVIN_OFFSET.search(expr):
-        return
+        return []
     fields = {v["name"]: v for v in meta.get("variables", [])}
-    for name in re.findall(r"[A-Za-z_]\w*", expr):
-        if name in fields and temperature_kind(units_of(fields[name])) == "c":
-            raise _script.ScriptError(
-                f"{name} is already in {units_of(fields[name])}: use it as it is, "
-                f"without 273.15")
+    return [Note(f"{name} is already in {units_of(fields[name])}: use it as it is, "
+                 f"without 273.15")
+            for name in re.findall(r"[A-Za-z_]\w*", expr)
+            if name in fields and temperature_kind(units_of(fields[name])) == "c"]
 
 
 # ----------------------------------------------------------- the view's centre
@@ -154,5 +144,6 @@ def facts(section: str, **ctx) -> list[str]:
 def check(state: dict, meta: dict) -> None:
     """Raises `ScriptError` where a hook finds the model's script wrong."""
     for hook in HOOKS:
-        if hook.check:
-            hook.check(state, meta)
+        for note in hook.check(state, meta) if hook.check else []:
+            if note.serious:
+                raise _script.ScriptError(note.text)

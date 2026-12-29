@@ -100,7 +100,7 @@ import re
 import time
 from pathlib import Path
 
-from . import client, hooks
+from . import checks, client, hooks
 from ._host import script as _script
 from .client import (
     ANTHROPIC_REPLY_TOKENS as ANTHROPIC_REPLY_TOKENS,   # kept: public names this
@@ -118,6 +118,8 @@ from .client import ANTHROPIC_URL as _ANTHROPIC_URL
 from .client import OFF as _OFF
 from .client import ON as _ON
 
+client.KEY_ENV = "GMPAS_CHAT_KEY"
+client.SETTINGS_FILE = lambda: config_path()
 _key = client.api_key
 _post = client.post
 _talk = client.talk
@@ -1268,11 +1270,6 @@ _NUDGE = ("That describes what you will do, but does nothing yet. Reply with the
 
 
 #: a number in a reply; "2D" and "t2m" are words
-_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?:e[+-]?\d+)?(?![\d]|-?d\b)"
-                     r"(?!\s+(?:levels?|(?:time )?steps?|times|fields?|layers?|lines?)\b)",
-                     re.I)
-
-
 def _facts(meta: dict, messages: list[dict]) -> str:
     """What the model was given that a number may come from: the file, the
     conversation, the view. Not the language's own examples."""
@@ -1291,19 +1288,7 @@ def _unread(reply: str, facts: str, record: dict) -> list[str]:
            for t in record.get("tools", [])):
         return []
 
-    def numbers(text):
-        return _NUMBER.findall(re.sub(r"(?<=\d),(?=\d{3}\b)", "", text))
-
-    given = {float(n) for n in numbers(facts)}
-    known = given | {k * 100 for k in given} | {k / 100 for k in given}       # Pa, hPa
-
-    def told(said: str) -> bool:
-        n = float(said)
-        places = len(said.partition(".")[2]) if "e" not in said.lower() else 9
-        return any(abs(n - k) <= 1e-9 * max(1.0, k) for k in known) \
-            or any(round(k, places) == n for k in given)
-
-    return [n for n in numbers(reply) if not told(n)]
+    return checks.unread_numbers(reply, facts)
 
 
 _NOT_READ = ("No tool gave you this number: {numbers}. Never state a value you have not "
