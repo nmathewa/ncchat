@@ -20,7 +20,6 @@ import re
 from ._host import script as _script
 from .checks import Hook, Note
 
-
 # ---------------------------------------------------------------- units
 
 def units_of(field: dict) -> str:

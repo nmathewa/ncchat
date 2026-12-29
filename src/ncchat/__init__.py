@@ -103,20 +103,34 @@ from pathlib import Path
 from . import checks, client, hooks
 from ._host import script as _script
 from .client import (
-    ANTHROPIC_REPLY_TOKENS as ANTHROPIC_REPLY_TOKENS,   # kept: public names this
-    CONTEXT_WARN as CONTEXT_WARN,                       # package has always had
-    LONG_THINKING_TOKENS as LONG_THINKING_TOKENS,
-    MAX_CONTEXT,
-    MAX_REPLY_TOKENS as MAX_REPLY_TOKENS,
-    MIN_CONTEXT as MIN_CONTEXT,
-    PROVIDERS,
-    THINK_LIMIT as THINK_LIMIT,
-    THINKING_TOKENS as THINKING_TOKENS,
-    ChatError,
+    ANTHROPIC_REPLY_TOKENS as ANTHROPIC_REPLY_TOKENS,  # kept: public names this
 )
 from .client import ANTHROPIC_URL as _ANTHROPIC_URL
+from .client import (
+    CONTEXT_WARN as CONTEXT_WARN,  # package has always had
+)
+from .client import (
+    LONG_THINKING_TOKENS as LONG_THINKING_TOKENS,
+)
+from .client import (
+    MAX_CONTEXT,
+    PROVIDERS,
+    ChatError,
+)
+from .client import (
+    MAX_REPLY_TOKENS as MAX_REPLY_TOKENS,
+)
+from .client import (
+    MIN_CONTEXT as MIN_CONTEXT,
+)
 from .client import OFF as _OFF
 from .client import ON as _ON
+from .client import (
+    THINK_LIMIT as THINK_LIMIT,
+)
+from .client import (
+    THINKING_TOKENS as THINKING_TOKENS,
+)
 
 client.KEY_ENV = "GMPAS_CHAT_KEY"
 client.SETTINGS_FILE = lambda: config_path()
